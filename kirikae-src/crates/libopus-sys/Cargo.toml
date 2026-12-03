@@ -1,0 +1,11 @@
+[package]
+name = "libopus-sys"
+description = "libopus (BSD, vendored from opus-head-sys 0.3.3) built with cc; just the decoder API Kirikae needs"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+build = "build.rs"
+links = "opus"
+
+[build-dependencies]
+cc = "1"

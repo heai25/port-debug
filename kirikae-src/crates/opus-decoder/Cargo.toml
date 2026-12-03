@@ -1,0 +1,13 @@
+[package]
+name = "opus-decoder"
+description = "Pure-Rust Opus decoder (vendored opus-decoder 0.1.1, MIT OR Apache-2.0, https://github.com/TadeuszWolfGang/Rusopus; thiserror dependency removed)"
+version = "0.1.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "opus_decoder"
+path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = "allow"

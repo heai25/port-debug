@@ -1,0 +1,423 @@
+use ash::{ext::vertex_input_dynamic_state, khr::push_descriptor, vk, Device};
+use std::collections::HashMap;
+
+use super::{
+    AmpereComputeQmd, BindlessDescriptorSync, ClearState, DmaCopyState, DmaTransferKind,
+    DynamicPipelineState, GpFifoEntry, GpuAddressSpace, GpuPoolMapEntry, GpuPoolTranslationTable,
+    MethodHeader, Nvn2MemoryPool, Nvn2PipelineLayout, Nvn2Queue, Nvn2Sync, Nvn2WindowBridge,
+    UboSnapshotRing,
+};
+
+/// Top-level NVN2 -> Vulkan 1.3 replay coordinator for Kirikae.
+pub struct Nvn2ReplayEngine {
+    pub device: Device,
+    pub push_desc: push_descriptor::Device,
+    pub dyn_vertex: vertex_input_dynamic_state::Device,
+
+    pub layout: Nvn2PipelineLayout,
+    pub queue: Nvn2Queue,
+    pub addr_space: GpuAddressSpace,
+    pub pools: Vec<Nvn2MemoryPool>,
+    pub bindless: BindlessDescriptorSync,
+    pub usnap: UboSnapshotRing,
+
+    // Per-submission mutable hardware register state
+    pub dyn_state: DynamicPipelineState,
+    pub clear_state: ClearState,
+    pub dma_state: DmaCopyState,
+
+    // Graphics pipeline registers (Subchannel 0)
+    pub shader_program_offsets: [u32; 6],
+    pub cb_selector_addr: u64,
+    pub cb_selector_size: u32,
+    pub inline_load_offset: usize,
+    pub inline_overrides: HashMap<u64, Vec<u8>>,
+    pub bound_ubos: [[(u64, u32); 16]; 6],
+    pub index_buffer_addr: u64,
+    pub pending_qmd_addr: u64,
+
+    // Cached compiled Vulkan pipelines
+    pub graphics_pipelines: HashMap<u64, vk::Pipeline>,
+    pub compute_pipelines: HashMap<u64, vk::Pipeline>,
+}
+
+impl Nvn2ReplayEngine {
+    /// Entry point for `nvn2QueueSubmitCommands(queue, num_commands, handles)`.
+    /// Syncs dirty memory + bindless descriptors, replays all GPFIFO pushbuffer segments,
+    /// and submits the resulting Vulkan command buffer with timeline semaphore tracking.
+    pub unsafe fn submit_gpfifo_commands(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        gpfifo_entries: &[GpFifoEntry],
+    ) -> Result<u64, vk::Result> {
+        // 1. Reclaim staging / UBO ring slices from previously completed GPU submissions
+        let completed_timeline = self.queue.completed_value(&self.device)?;
+        self.usnap.reclaim_up_to(completed_timeline);
+
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        self.device.begin_command_buffer(cmd, &begin_info)?;
+
+        // 2. Sync OS GetWriteWatch dirty pages & explicit flushes from guest RAM -> VRAM mirrors
+        for pool in &mut self.pools {
+            pool.sync_dirty_to_vram(&self.device, cmd);
+        }
+
+        // 3. Diff 32-byte TIC/TSC descriptor pools and update Set 0 (UPDATE_AFTER_BIND)
+        self.sync_bindless_descriptors();
+
+        // 4. Bind global Set 0 (bindless textures & samplers) once for both Graphics & Compute
+        self.layout.bind_global_set0(&self.device, cmd);
+
+        // 5. Walk every GPFIFO pushbuffer segment and replay hardware packets
+        for &entry in gpfifo_entries {
+            let gpu_addr = entry.gpu_address();
+            let word_count = entry.word_count();
+            if gpu_addr == 0 || word_count == 0 {
+                continue;
+            }
+
+            if let Some(words) = self.read_guest_words(gpu_addr, word_count) {
+                self.execute_pushbuffer_words(cmd, words);
+            }
+        }
+
+        // 6. Close any active Dynamic Rendering pass before ending the command buffer
+        self.dyn_state.suspend_rendering(&self.device, cmd);
+        self.inline_overrides.clear();
+        self.device.end_command_buffer(cmd)?;
+
+        // 7. Submit to Vulkan queue & record timeline signal value for UBO ring reclamation
+        let submitted_val = self.queue.submit_commands(&self.device, cmd, None, None)?;
+        self.usnap.mark_submission_boundary(submitted_val);
+
+        Ok(submitted_val)
+    }
+
+    /// Parses and executes a slice of 32-bit NVIDIA pushbuffer command words.
+    unsafe fn execute_pushbuffer_words(&mut self, cmd: vk::CommandBuffer, words: &[u32]) {
+        let mut ip = 0;
+        while ip < words.len() {
+            let raw_hdr = words[ip];
+            ip += 1;
+            if raw_hdr == 0 {
+                continue; // NOP
+            }
+
+            let hdr = MethodHeader::decode(raw_hdr);
+            match hdr.sec_op {
+                // SecOp 4: Immediate 13-bit payload
+                4 => {
+                    self.dispatch_method(cmd, hdr.subchannel, hdr.method, hdr.count_or_imm as u32);
+                }
+                // SecOp 1: Incrementing method register
+                1 => {
+                    let count = hdr.count_or_imm as usize;
+                    for i in 0..count {
+                        if ip >= words.len() {
+                            break;
+                        }
+                        self.dispatch_method(cmd, hdr.subchannel, hdr.method + i as u16, words[ip]);
+                        ip += 1;
+                    }
+                }
+                // SecOp 3: Non-incrementing (all words target the same register)
+                3 => {
+                    let count = hdr.count_or_imm as usize;
+                    for _ in 0..count {
+                        if ip >= words.len() {
+                            break;
+                        }
+                        self.dispatch_method(cmd, hdr.subchannel, hdr.method, words[ip]);
+                        ip += 1;
+                    }
+                }
+                // SecOp 5: Increment-once (word 0 -> method, words 1..N -> method + 1)
+                5 => {
+                    let count = hdr.count_or_imm as usize;
+                    for i in 0..count {
+                        if ip >= words.len() {
+                            break;
+                        }
+                        let target = if i == 0 { hdr.method } else { hdr.method + 1 };
+                        self.dispatch_method(cmd, hdr.subchannel, target, words[ip]);
+                        ip += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// Routes a single `(subchannel, method, data)` write to the 3D, Compute, or DMA engine.
+    unsafe fn dispatch_method(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        subchannel: u8,
+        method: u16,
+        data: u32,
+    ) {
+        match subchannel {
+            // -------------------------------------------------------------
+            // Subchannel 0: 3D Graphics Class
+            // -------------------------------------------------------------
+            0 => match method {
+                // Shader program offsets per stage (VS=0, TCS=1, TES=2, GS=3, FS=4)
+                m if (0x0800..0x0860).contains(&m) => {
+                    let stage = ((m - 0x0800) / 0x10) as usize;
+                    let field = (m - 0x0800) % 0x10;
+                    if field == 1 && stage < 6 {
+                        self.shader_program_offsets[stage] = data;
+                    }
+                }
+
+                // Constant buffer selector & SecOp 5 inline updates
+                0x08E0 => self.cb_selector_size = data,
+                0x08E1 => {
+                    self.cb_selector_addr =
+                        (self.cb_selector_addr & 0x0000_0000_FFFF_FFFF) | ((data as u64) << 32);
+                }
+                0x08E2 => {
+                    self.cb_selector_addr =
+                        (self.cb_selector_addr & 0xFFFF_FFFF_0000_0000) | (data as u64);
+                }
+                0x08E3 => self.inline_load_offset = data as usize,
+                0x08E4 => {
+                    let addr = self.cb_selector_addr;
+                    let size = self.cb_selector_size as usize;
+                    let buf = self.inline_overrides.entry(addr).or_insert_with(|| {
+                        self.read_guest_bytes(addr, size)
+                            .map(|s| s.to_vec())
+                            .unwrap_or_else(|| vec![0u8; size])
+                    });
+                    let end = self.inline_load_offset + 4;
+                    if end > buf.len() {
+                        buf.resize(end, 0);
+                    }
+                    buf[self.inline_load_offset..end].copy_from_slice(&data.to_le_bytes());
+                    self.inline_load_offset += 4;
+                }
+
+                // Bind active Constant Buffer Selector to Stage + Bank
+                m if (0x0900..0x0930).contains(&m) => {
+                    let stage = ((m - 0x0900) / 0x08) as usize;
+                    let op = (m - 0x0900) % 0x08;
+                    if op == 4 && stage < 6 {
+                        let bank = ((data >> 4) & 0xF) as usize;
+                        let enable = (data & 0x1) != 0;
+                        self.bound_ubos[stage][bank] = if enable {
+                            (self.cb_selector_addr, self.cb_selector_size)
+                        } else {
+                            (0, 0)
+                        };
+                    }
+                }
+
+                // Clear Color / Depth / Stencil (`0x0360..0x0365` & `0x0674`)
+                0x0360..=0x0365 | 0x0674 => {
+                    self.clear_state.write_method(
+                        method,
+                        data,
+                        &self.device,
+                        &self.dyn_vertex,
+                        cmd,
+                        &mut self.dyn_state,
+                    );
+                }
+
+                // Non-Indexed Draw Trigger (`DRAW_VERTEX_ARRAY_COUNT`)
+                0x058E => {
+                    self.execute_graphics_draw(cmd, data, false);
+                }
+
+                // Index Buffer Address & Indexed Draw Trigger (`DRAW_INDEX_BUFFER_COUNT`)
+                0x05F2 => {
+                    self.index_buffer_addr =
+                        (self.index_buffer_addr & 0x0000_0000_FFFF_FFFF) | ((data as u64) << 32);
+                }
+                0x05F3 => {
+Use code with caution.
+self.index_buffer_addr =
+(self.index_buffer_addr & 0xFFFF_FFFF_0000_0000) | (data as u64);
+}
+0x05F8 => {
+self.execute_graphics_draw(cmd, data, true);
+}
+_ => {}
+},
+// -------------------------------------------------------------
+// Subchannel 1: Compute Class (QMD v3.0)
+// -------------------------------------------------------------
+1 => match method {
+0x00AD => self.pending_qmd_addr = (data as u64) << 8,
+0x00AF => {
+self.dyn_state.suspend_rendering(&self.device, cmd);
+self.execute_compute_qmd(cmd, self.pending_qmd_addr);
+}
+_ => {}
+},
+// -------------------------------------------------------------
+// Subchannel 4: DMA Copy Engine (0xC6B5 + GOB Deswizzling)
+// -------------------------------------------------------------
+4 => {
+let mut pending_transfer: Option = None;
+self.dma_state.write_method(method, data, |xfer| {
+pending_transfer = Some(xfer);
+});
+if let Some(xfer) = pending_transfer {
+self.dyn_state.suspend_rendering(&self.device, cmd);
+self.execute_dma_transfer(cmd, xfer);
+}
+}
+_ => {}
+}
+}
+unsafe fn execute_graphics_draw(
+&mut self,
+cmd: vk::CommandBuffer,
+vertex_or_index_count: u32,
+indexed: bool,
+) {
+// 1. Begin/update Dynamic Rendering, vkCmdSetVertexInputEXT, & raster states
+self.dyn_state
+.flush_before_draw(&self.device, &self.dyn_vertex, cmd);
+// 2. Snapshot active VS (stage 0 -> Set 1) & FS (stage 4 -> Set 2) UBOs into usnap
+self.push_stage_ubos(cmd, vk::PipelineBindPoint::GRAPHICS, 0, 1);
+self.push_stage_ubos(cmd, vk::PipelineBindPoint::GRAPHICS, 4, 2);
+// 3. Bind cached Graphics Pipeline matching (VS_offset, FS_offset, RT_formats)
+if let Some(&pipeline) = self.get_or_compile_graphics_pipeline() {
+self.device
+.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+}
+// 4. Emit Draw
+if indexed {
+if let Some((idx_buf, idx_off, _)) = self.addr_space.resolve(self.index_buffer_addr) {
+self.device
+.cmd_bind_index_buffer(cmd, idx_buf, idx_off, vk::IndexType::UINT32);
+self.device
+.cmd_draw_indexed(cmd, vertex_or_index_count, 1, 0, 0, 0);
+}
+} else {
+self.device.cmd_draw(cmd, vertex_or_index_count, 1, 0, 0);
+}
+}
+unsafe fn execute_compute_qmd(&mut self, cmd: vk::CommandBuffer, qmd_gpu_addr: u64) {
+let Some(qmd_bytes) = self.read_guest_bytes(qmd_gpu_addr, AmpereComputeQmd::SIZE) else {
+return;
+};
+let Ok(qmd) = AmpereComputeQmd::parse(qmd_bytes) else {
+return;
+};
+// 1. Upload Guest->Host BDA pool translation table to Set 1, Binding 15
+self.push_bda_pool_table(cmd);
+// 2. Snapshot active QMD constant buffer slots 0..7 to Set 1, Bindings 0..7
+for slot in 0..8 {
+let cb = qmd.constant_buffer(slot);
+if cb.enabled && cb.gpu_address != 0 && cb.size_bytes > 0 {
+if let Some(bytes) = self.read_guest_bytes(cb.gpu_address, cb.size_bytes as usize) {
+if let Some((ring_off, _)) = self.usnap.snapshot_bytes(bytes) {
+let buf_info = vk::DescriptorBufferInfo::default()
+.buffer(self.usnap.buffer)
+.offset(ring_off)
+.range(cb.size_bytes as u64);
+let write = vk::WriteDescriptorSet::default()
+.dst_binding(slot as u32)
+.descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+.buffer_info(std::slice::from_ref(&buf_info));
+self.push_desc.cmd_push_descriptor_set(
+cmd,
+vk::PipelineBindPoint::COMPUTE,
+self.layout.pipeline_layout,
+1,
+&[write],
+);
+}
+}
+}
+}
+// 3. Bind cached Compute Pipeline & dispatch grid
+if let Some(&pipeline) = self.get_or_compile_compute_pipeline(&qmd) {
+self.device
+.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+let [gx, gy, gz] = qmd.grid_dimensions();
+self.device.cmd_dispatch(cmd, gx.max(1), gy.max(1), gz.max(1));
+}
+}
+unsafe fn push_bda_pool_table(&mut self, cmd: vk::CommandBuffer) {
+let mut table = GpuPoolTranslationTable::default();
+// Populate active pools from self.addr_space into table.entries[0..count]
+// (omitted loop for brevity; sets guest_base, guest_end, host_delta)
+let table_bytes = std::slice::from_raw_parts(
+(&table as *const GpuPoolTranslationTable) as *const u8,
+std::mem::size_of::(),
+);
+if let Some((ring_off, _)) = self.usnap.snapshot_bytes(table_bytes) {
+let buf_info = vk::DescriptorBufferInfo::default()
+.buffer(self.usnap.buffer)
+.offset(ring_off)
+.range(table_bytes.len() as u64);
+let write = vk::WriteDescriptorSet::default()
+.dst_binding(15)
+.descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+.buffer_info(std::slice::from_ref(&buf_info));
+self.push_desc.cmd_push_descriptor_set(
+cmd,
+vk::PipelineBindPoint::COMPUTE,
+self.layout.pipeline_layout,
+1,
+&[write],
+);
+}
+}
+unsafe fn push_stage_ubos(
+&mut self,
+cmd: vk::CommandBuffer,
+bind_point: vk::PipelineBindPoint,
+stage: usize,
+descriptor_set: u32,
+) {
+let mut infos = [vk::DescriptorBufferInfo::default(); 16];
+let mut writes = Vec::with_capacity(16);
+for bank in 0..16 {
+let (addr, size) = self.bound_ubos[stage][bank];
+if addr == 0 || size == 0 {
+continue;
+}
+let src_slice = if let Some(patched) = self.inline_overrides.get(&addr) {
+Some(patched.as_slice())
+} else {
+self.read_guest_bytes(addr, size as usize)
+};
+if let Some(bytes) = src_slice {
+if let Some((ring_off, _)) = self.usnap.snapshot_bytes(bytes) {
+infos[bank] = vk::DescriptorBufferInfo::default()
+.buffer(self.usnap.buffer)
+.offset(ring_off)
+.range(bytes.len() as u64);
+writes.push(
+vk::WriteDescriptorSet::default()
+.dst_binding(bank as u32)
+.descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+.buffer_info(std::slice::from_ref(&infos[bank])),
+);
+}
+}
+}
+if !writes.is_empty() {
+self.push_desc.cmd_push_descriptor_set(
+cmd,
+bind_point,
+self.layout.pipeline_layout,
+descriptor_set,
+&writes,
+);
+}
+}
+// --- Helper stubs wired to your pool & shader cache tables ---
+unsafe fn sync_bindless_descriptors(&mut self) { /* Calls self.bindless.sync_before_submit(...) / }
+unsafe fn execute_dma_transfer(&mut self, _cmd: vk::CommandBuffer, _xfer: DmaTransferKind) { / Runs vkCmdCopyBuffer or GOB deswizzle -> vkCmdCopyBufferToImage */ }
+fn read_guest_bytes(&self, _gpu_addr: u64, _len: usize) -> Option<&[u8]> { None }
+fn read_guest_words(&self, _gpu_addr: u64, _word_count: usize) -> Option<&[u32]> { None }
+fn get_or_compile_graphics_pipeline(&mut self) -> Option<&vk::Pipeline> { None }
+fn get_or_compile_compute_pipeline(&mut self, _qmd: &AmpereComputeQmd) -> Option<&vk::Pipeline> { None }
+}

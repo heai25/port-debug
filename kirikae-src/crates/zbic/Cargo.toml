@@ -1,0 +1,16 @@
+[package]
+name = "kirikae-zbic"
+description = "ZBIC (Switch 2 NSO) decompression: ruzstd 0.8.3 (MIT, by Moritz Borcherding) with BIC-coded FSE headers"
+version = "0.8.3"
+edition = "2018"
+license = "MIT"
+
+[features]
+default = ["std"]
+std = []
+
+[lib]
+path = "src/lib.rs"
+
+[lints.rust]
+unexpected_cfgs = "allow"
