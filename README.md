@@ -12,10 +12,17 @@ the game runs with zero debug overhead.
 
 ## GUI
 
-`Singularity Tool.exe` (built from this folder's sources) has a **Debug** tab with a
-toggle for every switch. Check the boxes, press **Play**, and the tool sets the matching
-`KIRIKAE_*` variables on the game process. Settings persist in `switchrecomp-app.json`.
-Start it from this folder with `singularity-tool.cmd` (uses your existing game library).
+The `src/` folder is the GUI's source (`main.rs` + `app.rs`, with `crypto/`, `seeds.rs`,
+`shaders.rs` and friends), and `src/Cargo.toml` builds it as the `switchrecomp` binary.
+It has a **Debug** tab with a toggle for every switch. Check the boxes, press **Play**,
+and the tool sets the matching `KIRIKAE_*` variables on the game process. Settings persist
+in `switchrecomp-app.json`. Start it from this folder with `singularity-tool.cmd` (uses
+your existing game library).
+
+The checked-in `Singularity Tool.exe` and `switchrecomp.exe` were built from a slightly
+newer revision than the source here, so treat `src/` as reference — expect to reconcile a
+few things before it compiles clean. It depends on the crates in the `kirikae-src`
+submodule, so clone with `--recurse-submodules` first.
 
 ## What each toggle produces
 
@@ -69,7 +76,7 @@ configuration joins a game already running.
 - `crates/rt/src/gpu/vulkan/pipeline.rs` — shader dumps + SPIR-V disassembly, sanitize gate
 - `crates/rt/src/gpu/vulkan/mod.rs` + `images.rs` — VK_EXT_debug_utils object naming, texture trace
 - `crates/rt/src/host1x/nvdec.rs` — NAL splitter, `nal_trace.log`, Annex-B dump
-- `src/app.rs` (the debug tool's own GUI source) — Debug tab (GUI toggles, env passing to Play)
+- `src/app.rs` (the debug tool's own GUI source, in this repo) — Debug tab (GUI toggles, env passing to Play)
 
 ## Getting a working copy
 

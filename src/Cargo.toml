@@ -1,0 +1,26 @@
+[package]
+name = "switchrecomp"
+description = "GUI front-end for the Kirikae Switch recompiler: dump import, build, and live debug tooling"
+version = "0.1.2"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "switchrecomp"
+path = "main.rs"
+
+[dependencies]
+eframe = "0.31"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde_json = "1"
+ruzstd = "0.8"
+
+# The recompiler itself lives in the kirikae-src submodule.
+kirikae-loader = { path = "../kirikae-src/crates/loader" }
+kirikae-recomp = { path = "../kirikae-src/crates/recomp" }
+kirikae-maxwell = { path = "../kirikae-src/crates/maxwell" }
+kirikae-testkit = { path = "../kirikae-src/crates/testkit", default-features = false }
+
+[profile.release]
+opt-level = 2
