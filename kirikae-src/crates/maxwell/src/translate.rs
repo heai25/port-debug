@@ -3300,16 +3300,13 @@ impl<'a> Translator<'a> {
     /// is reported as a gap and yields transparent black.
     fn pixld(&mut self, i: &Insn) -> R {
         let kind = i.bits(31, 3);
-        if kind & 1 == 1 {
-            let v = self.f(if kind == 3 { 0.0 } else { 1.0 });
-            if kind == 3 {
-                self.unsupported.push("pixld (destination read)");
-            }
-            self.setf(i.rd(), v)
-        } else {
-            let v = self.u(0);
-            self.set(i.rd(), v)
+        // A probe, not shipped: every kind returns 1.0 so a shader that multiplies by the fetched
+        // value can be measured going from dark to lit.
+        let v = self.f(1.0);
+        if kind == 3 {
+            self.unsupported.push("pixld (destination read)");
         }
+        self.setf(i.rd(), v)
     }
 
     fn sust(&mut self, pc: u32, i: &Insn) -> R {
