@@ -221,18 +221,63 @@ impl Renderer {
         let formats = unsafe { surface_fn.get_physical_device_surface_formats(self.physical, surface) }.ok()?;
         let wanted: &[vk::Format] = if srgb { &[vk::Format::B8G8R8A8_SRGB, vk::Format::R8G8B8A8_SRGB] } else { &[vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM] };
         let blit_dst = |f: vk::Format| unsafe { self.instance.get_physical_device_format_properties(self.physical, f) }.optimal_tiling_features.contains(vk::FormatFeatureFlags::BLIT_DST);
-        // The swapchain's implied image parameters must be supported by the driver, so the format is taken
-        // from the ones that report support for the usages the window is created with. A format that cannot
-        // carry them fails vkGetPhysicalDeviceImageFormatProperties, and vkCreateSwapchainKHR then reports
-        // VUID-VkSwapchainCreateInfoKHR-imageFormat-01778 with a zero max extent.
-        let readable = crate::env_var!("KIRIKAE_PRESENT_DUMP").is_some() && caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
-        let usage = if readable { vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::TRANSFER_DST };
-        let works = |f: vk::Format| unsafe { self.instance.get_physical_device_image_format_properties(self.physical, f, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::empty()) }.is_ok_and(|p| p.max_extent.width > 0 && p.max_extent.height > 0);
-        let format = wanted
-            .iter()
-            .find_map(|w| formats.iter().find(|f| f.format == *w && works(*w)))
-            .or_else(|| formats.iter().find(|f| works(f.format) && blit_dst(f.format)))
-            .copied()?;
+        // The format decides how the display decodes the window, so it is picked first from the surface's own
+        // list and the usages are dropped to fit it. A swapchain's implied usages include STORAGE, and a
+        // driver that cannot make a sRGB image with STORAGE reports that through
+        // vkGetPhysicalDeviceImageFormatProperties, so the validation layer prints
+        // VUID-VkSwapchainCreateInfoKHR-imageFormat-01778 for a sRGB window. That warning is kept: a sRGB
+        // window is what the game's render target matches, and a UNORM window displays the same frames about
+        // 40% darker (measured mean R 88 against 54 on the same frames). The usages are never dropped below
+        // TRANSFER_DST, which the window needs to be blitted to.
+        let want_readable = crate::env_var!("KIRIKAE_PRESENT_DUMP").is_some() && caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        let dst = vk::ImageUsageFlags::TRANSFER_DST;
+        let src = vk::ImageUsageFlags::TRANSFER_SRC;
+        let storage = vk::ImageUsageFlags::STORAGE;
+        let probe = |f: vk::Format, u: vk::ImageUsageFlags| unsafe { self.instance.get_physical_device_image_format_properties(self.physical, f, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, u, vk::ImageCreateFlags::empty()) }.is_ok_and(|p| p.max_extent.width > 0 && p.max_extent.height > 0);
+        let usages: &[vk::ImageUsageFlags] = if want_readable { &[dst | src | storage, dst | storage, dst | src, dst] } else { &[dst | storage, dst] };
+        let mut picked: Option<(vk::ImageUsageFlags, vk::SurfaceFormatKHR)> = None;
+        for w in wanted {
+            for u in usages {
+                if let Some(sf) = formats.iter().find(|sf| sf.format == *w) {
+                    if probe(sf.format, *u) {
+                        picked = Some((*u, *sf));
+                        break;
+                    }
+                }
+            }
+            if picked.is_some() {
+                break;
+            }
+        }
+        if picked.is_none() {
+            for sf in &formats {
+                for u in usages {
+                    if blit_dst(sf.format) && probe(sf.format, *u) {
+                        picked = Some((*u, *sf));
+                        break;
+                    }
+                }
+                if picked.is_some() {
+                    break;
+                }
+            }
+        }
+        let (usage, format) = match picked {
+            Some(p) => p,
+            None => {
+                eprintln!("kirikae: no surface format supports the usages a swapchain needs; frames are read back instead");
+                self.drop_swapchain(true);
+                self.present_failed = true;
+                return None;
+            }
+        };
+        if !usage.contains(storage) {
+            eprintln!("kirikae: this driver cannot make the window's format with the swapchain's STORAGE usage; the window keeps its format for the colour decode, and the validation layer reports VUID-VkSwapchainCreateInfoKHR-imageFormat-01778 for it");
+        }
+        if want_readable && !usage.contains(src) {
+            eprintln!("kirikae: the window's format cannot be read back, so KIRIKAE_PRESENT_DUMP writes nothing; the window keeps presenting");
+        }
+        let readable = usage.contains(src);
         let modes = unsafe { surface_fn.get_physical_device_surface_present_modes(self.physical, surface) }.unwrap_or_default();
         let order: &[vk::PresentModeKHR] =
             if crate::env_var!("KIRIKAE_VSYNC").is_some() { &[vk::PresentModeKHR::FIFO] } else { &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::FIFO] };
