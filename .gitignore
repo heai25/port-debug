@@ -1,8 +1,7 @@
-﻿# ---------------------------------------------------------------------------
-# Game content: NEVER belongs in this repository.
-# Metroid Prime Remastered (or any other game) is copyrighted and cannot be
-# distributed here. This covers the decrypted ExeFS image, ROMFS, NSOs, saves,
-# keys and everything derived from a dump.
+# ---------------------------------------------------------------------------
+# Game content: NEVER belongs in this repository. Shipped games are copyrighted
+# and cannot be distributed here. This covers the decrypted ExeFS image, ROMFS,
+# NSOs, saves, keys and everything derived from a dump.
 # ---------------------------------------------------------------------------
 games/
 *.exe.before-refine
@@ -79,5 +78,4 @@ side-session-notes/
 # Working copy of this folder kept for the GUI's own use; not tracked.
 switch-recomp-with-debug-tool/
 
-# Game dump folder (never committed): Metroid Prime Remastered content.
-metroid-prime/
+# A game dump folder copied next to this repo; never committed.

@@ -340,8 +340,8 @@ pub fn run(dump: &Path, out: &Path, all_files: bool) -> Result<(), String> {
 }
 
 /// Every program in a folder of shader dumps: the `<addr>_<stage>.code.bin` files the runtime writes
-/// with `KIRIKAE_DUMP_SHADERS=1`. Games that build their shader programs at run time (Metroid Prime
-/// Remastered keeps them in code, not in RomFS files) are only visible this way.
+/// with `KIRIKAE_DUMP_SHADERS=1`. Games that keep their shader programs in code rather than in RomFS
+/// files are only visible this way.
 pub fn run_dir(dir: &Path, out: &Path) -> Result<(), String> {
     let started = std::time::Instant::now();
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;

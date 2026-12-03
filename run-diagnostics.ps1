@@ -1,16 +1,26 @@
-# Metroid Prime Remastered diagnostic runs (Part 3 commands, adapted to this machine).
-# Usage: .\run-mpr.ps1            -> full diagnostic run
-#        .\run-mpr.ps1 -Sanitize   -> NaN / FMZ sanitizer test (black 3D check)
-#        .\run-mpr.ps1 -Dump       -> dump shaders, textures, H.264 packets
-#        .\run-mpr.ps1 -Plain      -> no instrumentation
+# Diagnostic runs for a recompiled Switch game.
+# Usage: .\run-diagnostics.ps1 -Exe <path to the game's exe>   -> full diagnostic run
+#        .\run-diagnostics.ps1 -Exe <path> -Sanitize           -> NaN / FMZ sanitizer test (black 3D check)
+#        .\run-diagnostics.ps1 -Exe <path> -Dump              -> dump shaders, textures, H.264 packets
+#        .\run-diagnostics.ps1 -Exe <path> -Plain            -> no instrumentation
+# Without -Exe it runs the newest exe under $env:SWITCHRECOMP_HOME\games.
 param(
+    [string]$Exe,
     [switch]$Sanitize,
     [switch]$Dump,
     [switch]$Plain
 )
 
-# Point these at your own library — nothing game-related ships with this repo.
-$exe = "$env:SWITCHRECOMP_HOME\games\metroid-prime-remastered\metroid-prime-remastered.exe"
+if (-not $Exe) {
+    $root = Join-Path $env:SWITCHRECOMP_HOME 'games'
+    $found = Get-ChildItem -Path $root -Recurse -Filter '*.exe' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $found) {
+        Write-Host "no game exe under $root; pass -Exe <path>"
+        exit 1
+    }
+    $Exe = $found.FullName
+}
 $dir = Join-Path $PSScriptRoot "debug_dumps"
 
 $env:RUST_BACKTRACE = "1"
@@ -33,12 +43,12 @@ if ($Dump -or -not $Sanitize -and -not $Plain) {
     $env:RUST_LOG = "info,kirikae_rt=debug"
 }
 
-Push-Location (Split-Path $exe)
+Push-Location (Split-Path $Exe)
 try {
     if (-not $Plain) {
         Write-Host "dumps and crash_report.txt go to: $dir"
     }
-    & $exe
+    & $Exe
     Write-Host "exit code $LASTEXITCODE"
     if ($Plain) {
         exit

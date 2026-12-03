@@ -348,7 +348,7 @@ fn a_128_bit_constant_load_fills_four_registers() {
     assert_eq!(stores(6), stores(4) + 3);
 }
 
-/// The word Metroid Prime Remastered's UI fragment shaders use: PIXLD with Rd = R0, Ra = RZ,
+/// The word the UI fragment shaders of the game we validate against use: PIXLD with Rd = R0, Ra = RZ,
 /// Rb = PT and coverage (bits 31..33 = 1). While PIXLD was missing, every 3D draw that used
 /// one of these shaders was skipped, so the game drew nothing but its clears.
 const PIXLD_COVERAGE: u64 = 0xEFE8_E002_8007_FF00;

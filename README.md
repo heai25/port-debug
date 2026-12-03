@@ -84,18 +84,20 @@ Two sources, because games keep programs in two places:
   inside zstd frames of packed archives.
 - `shaders <folder> <dir>` — the `<addr>_<stage>.code.bin` files the runtime writes
   with `KIRIKAE_DUMP_SHADERS=1`. A game that builds its programs at run time has no
-  program files to scan, so this is the only way to see them. Metroid Prime
-  Remastered is that case: its 50 distinct fragment programs come out of memory,
-  and scanning its RomFS finds nothing.
+  program files to scan, so this is the only way to see them: the programs come out
+  of memory, and scanning the RomFS finds nothing.
 
-## PowerShell runs (adapted from part3)
+## PowerShell runs
 
 ```
-.\run-mpr.ps1          # full diagnostics: breadcrumbs, validation, shader/texture/NAL dumps
-.\run-mpr.ps1 -Sanitize # NaN / FMZ sanitizer test (black 3D check)
-.\run-mpr.ps1 -Dump     # dump shaders, textures, H.264 packets for offline inspection
-.\run-mpr.ps1 -Plain    # no instrumentation
+.\run-diagnostics.ps1 -Exe <game exe>   # full diagnostics: breadcrumbs, validation, shader/texture/NAL dumps
+.\run-diagnostics.ps1 -Exe <game exe> -Sanitize # NaN / FMZ sanitizer test (black 3D check)
+.\run-diagnostics.ps1 -Exe <game exe> -Dump     # dump shaders, textures, H.264 packets for offline inspection
+.\run-diagnostics.ps1 -Exe <game exe> -Plain    # no instrumentation
 ```
+
+Without `-Exe` it runs the newest exe under `$env:SWITCHRECOMP_HOME\games`. No game
+content ships with this repo, so you point the script at your own build.
 
 ## VS Code (F5, CodeLLDB)
 
@@ -119,7 +121,7 @@ In this repo:
 - `src/app.rs` — the Debug tab: GUI toggles, env passing to Play
 - `wip/app_tools.rs`, `wip/shaders.rs` — drafts of a Tools tab and a shader scanner, ahead of the vendored Kirikae API
 - `src/crypto/` — NCA/NCZ/eticket key handling, with public test vectors
-- `run-mpr.ps1` — the diagnostics run lines below
+- `run-diagnostics.ps1` — the diagnostics run lines above
 - `setup.ps1`, `build.ps1` — install dependencies and build; rebuild after edits
 
 In `kirikae-src` (vendored in this repo):

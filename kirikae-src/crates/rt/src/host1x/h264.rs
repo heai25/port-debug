@@ -261,10 +261,11 @@ impl Decoder {
 
 #[cfg(feature = "h264")]
 /// OpenH264 stops on a NAL type it has no decoder for, while the NVDEC hardware ignores it and carries on
-/// with the rest of the picture. Metroid Prime Remastered's fade pictures carry two one-byte NAL units of
-/// type 11, which made the decoder return a base-level defect (Native:16384) and the game re-submitted the
-/// same picture forever. Drop the units the decoder cannot use and keep the rest of the bytes as they are,
-/// so the picture that is fed to OpenH264 is exactly what it was before for the units that are kept.
+/// with the rest of the picture. The fade pictures of the game we validate against carry two one-byte NAL
+/// units of type 11, which made the decoder return a base-level defect (Native:16384) and the game
+/// re-submitted the same picture forever. Drop the units the decoder cannot use and keep the rest of the
+/// bytes as they are, so the picture that is fed to OpenH264 is exactly what it was before for the units
+/// that are kept.
 fn supported_units(packet: &[u8]) -> Vec<u8> {
     let supported = |t: u8| (1..=10).contains(&t) || (14..=16).contains(&t);
     let start = |b: &[u8]| b.starts_with(&[0, 0, 1]) || b.starts_with(&[0, 0, 0, 1]);

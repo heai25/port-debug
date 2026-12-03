@@ -3292,12 +3292,12 @@ impl<'a> Translator<'a> {
     /// PIXLD reads per-fragment state the fixed-function pipeline does not expose: the pixel's
     /// coverage mask, its sample index, a byte offset in the pixel, or the destination colour.
     /// The sub-op is bits 31..33: 0 = MyIndex, 1 = coverage, 2 = offset, 3 = destination colour,
-    /// and the top bit of the field is a flag the words we have seen carry. Metroid Prime
-    /// Remastered's UI fragment shaders all ask for the same thing, `0xEFE8E0028007FF00` (sub-op 5,
-    /// `Rd = R0`, `Ra = RZ`, `Rb = PT`): coverage. The targets the game renders to are
-    /// single-sampled, so coverage is 1.0 and the sample index is 0, which is what its own
-    /// edge-blending maths needs. A destination-colour read is not a constant, so it is reported as
-    /// a gap and yields transparent black.
+    /// and the top bit of the field is a flag the words we have seen carry. The UI fragment
+    /// shaders of the game we validate against all ask for the same thing,
+    /// `0xEFE8E0028007FF00` (sub-op 5, `Rd = R0`, `Ra = RZ`, `Rb = PT`): coverage. The targets
+    /// it renders to are single-sampled, so coverage is 1.0 and the sample index is 0, which is
+    /// what its own edge-blending maths needs. A destination-colour read is not a constant, so it
+    /// is reported as a gap and yields transparent black.
     fn pixld(&mut self, i: &Insn) -> R {
         let kind = i.bits(31, 3);
         if kind & 1 == 1 {
