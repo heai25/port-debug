@@ -260,6 +260,39 @@ impl Decoder {
 }
 
 #[cfg(feature = "h264")]
+/// OpenH264 stops on a NAL type it has no decoder for, while the NVDEC hardware ignores it and carries on
+/// with the rest of the picture. Metroid Prime Remastered's fade pictures carry two one-byte NAL units of
+/// type 11, which made the decoder return a base-level defect (Native:16384) and the game re-submitted the
+/// same picture forever. Drop the units the decoder cannot use and keep the rest of the bytes as they are,
+/// so the picture that is fed to OpenH264 is exactly what it was before for the units that are kept.
+fn supported_units(packet: &[u8]) -> Vec<u8> {
+    let supported = |t: u8| (1..=10).contains(&t) || (14..=16).contains(&t);
+    let start = |b: &[u8]| b.starts_with(&[0, 0, 1]) || b.starts_with(&[0, 0, 0, 1]);
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < packet.len() {
+        if !start(&packet[at..]) {
+            at += 1;
+            continue;
+        }
+        let len = if packet[at..].starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
+        let mut next = packet.len();
+        for j in at + len..packet.len() {
+            if start(&packet[j..]) {
+                next = j;
+                break;
+            }
+        }
+        let t = packet[at + len] & 0x1f;
+        if supported(t) {
+            out.extend_from_slice(&packet[at..next]);
+        }
+        at = next;
+    }
+    out
+}
+
+#[cfg(feature = "h264")]
 pub struct Decoder {
     inner: OpenH264,
     headers: Vec<u8>,
@@ -281,6 +314,7 @@ impl Decoder {
             self.headers = headers;
         }
         packet.extend_from_slice(slices);
+        let packet = supported_units(&packet);
         let options = DecodeOptions::new().flush_after_decode(Flush::Flush);
         let yuv = match self.inner.decode_with_options(&packet, options) {
             Ok(Some(yuv)) => yuv,
@@ -339,6 +373,15 @@ mod tests {
         let mut out = Vec::new();
         w.nal(0x68, &mut out);
         assert_eq!(&out[5..], [0b0000_1000, 0b0111_1111, 0xff, 0x80]);
+    }
+
+    #[cfg(feature = "h264")]
+    #[test]
+    fn unsupported_nal_units_are_dropped() {
+        // SPS, PPS, a reserved unit of type 11, then a slice. The reserved unit is what the fade pictures
+        // carry, and OpenH264 stops the whole picture on it.
+        let packet = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 4, 0, 0, 1, 0x0b, 0, 0, 1, 0x01, 5, 6];
+        assert_eq!(supported_units(&packet), [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 4, 0, 0, 1, 0x01, 5, 6]);
     }
 
     struct Bits<'a>(&'a [u8], usize);
