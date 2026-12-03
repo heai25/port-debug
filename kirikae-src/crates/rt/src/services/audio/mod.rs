@@ -109,14 +109,34 @@ impl Service for AudioRendererManager {
                 let params = Params::parse(&req.data);
                 let p = c.process();
                 p.log_ipc(format!("audren: open {params:?}"));
+                // The audio library moves the Opus voice decoder object into the
+                // OpenAudioRenderer request; the mixer decodes wave packets
+                // through it.
+                let decoder = resolve_decoder(p, req);
+                if let Some(d) = &decoder {
+                    p.log_ipc(format!("audren: renderer decoder is {}", d.name()));
+                }
                 let event = p.create_event(false);
-                let state = Mutex::new(mixer::State::new(params.sizes()));
+                let mut state = mixer::State::new(params.sizes());
+                if let Some(d) = decoder {
+                    state.set_decoder(d);
+                }
+                let state = Mutex::new(state);
                 let r = Arc::new(Renderer { params, event, started: AtomicBool::new(false), state });
                 start_ticks(p, r.clone());
                 Reply::ok().object(r)
             }
             1 => Reply::ok().u64(0x10_0000),
             2 | 4 => Reply::ok().object(Arc::new(AudioDevice)),
+            5 => {
+                // OpenAudioDecoder: the game moves the IHardwareOpusDecoder handle
+                // in; the returned IAudioDecoder is what the renderer init info
+                // carries back on the next command.
+                match resolve_decoder(c.process(), req) {
+                    Some(inner) => Reply::ok().object(Arc::new(DecoderProxy { inner })),
+                    None => Reply::err(crate::ipc::RESULT_INVALID_HANDLE as u32),
+                }
+            }
             _ => unimplemented("audren:u", c, req),
         }
     }
@@ -127,6 +147,32 @@ struct Renderer {
     event: u32,
     started: AtomicBool,
     state: Mutex<mixer::State>,
+}
+
+/// Resolve the moved-in decoder object handle of an audren request through the
+/// process handle table.
+fn resolve_decoder(p: &Process, req: &Request) -> Option<Arc<dyn Service>> {
+    req.move_handles.iter().find_map(|&h| p.handles.lock().unwrap().session(h).and_then(|s| s.object()))
+}
+
+/// IAudioDecoder returned by OpenAudioDecoder. The decode bridge and the command
+/// calls are forwarded to the hardware decoder object the game moved in.
+struct DecoderProxy {
+    inner: Arc<dyn Service>,
+}
+
+impl Service for DecoderProxy {
+    fn name(&self) -> String {
+        "audren:u/IAudioDecoder".into()
+    }
+
+    fn decode(&self, packet: &[u8], samples: u32) -> Result<Vec<i16>, u32> {
+        self.inner.decode(packet, samples)
+    }
+
+    fn call(&self, c: &mut Cpu, req: &Request) -> Reply {
+        self.inner.call(c, req)
+    }
 }
 
 fn start_ticks(p: &'static Process, r: Arc<Renderer>) {

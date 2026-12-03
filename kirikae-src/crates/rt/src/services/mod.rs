@@ -144,6 +144,12 @@ impl Reply {
 pub trait Service: Send + Sync {
     fn name(&self) -> String;
     fn call(&self, c: &mut Cpu, req: &Request) -> Reply;
+    /// Decode a packet to interleaved s16 PCM. The `hwopus` decoder implements this;
+    /// the default is `unimplemented` for services that carry no decoder.
+    fn decode(&self, packet: &[u8], samples: u32) -> Result<Vec<i16>, u32> {
+        let _ = (packet, samples);
+        Err(result::CMIF_UNKNOWN_COMMAND)
+    }
 }
 
 pub fn open(name: &str) -> Arc<dyn Service> {

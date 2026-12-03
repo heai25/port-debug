@@ -205,7 +205,7 @@ fn parse_padding_len(data: &[u8]) -> Result<(usize, usize), Error> {
     Ok((pad, used))
 }
 
-fn samples_per_frame_48k(toc: u8) -> usize {
+pub(crate) fn samples_per_frame_48k(toc: u8) -> usize {
     // Port of libopus' `opus_packet_get_samples_per_frame()`, specialized to Fs=48000.
     if (toc & 0x80) != 0 {
         let audiosize = ((toc >> 3) & 0x03) as usize;

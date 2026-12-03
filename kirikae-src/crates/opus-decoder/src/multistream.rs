@@ -136,7 +136,7 @@ impl OpusMultistreamDecoder {
         for (stream_idx, sub_packet) in sub_packets.iter().enumerate() {
             let channels = self.stream_channels(stream_idx);
             let mut buf = vec![0i16; frame_size * channels];
-            let written = self.decoders[stream_idx].decode(sub_packet, &mut buf, fec)?;
+            let written = self.decoders[stream_idx].decode(frame_bytes(sub_packet, stream_idx + 1 == self.nb_streams), &mut buf, fec)?;
             if written != frame_size {
                 return Err(OpusError::InvalidPacket);
             }
@@ -208,7 +208,7 @@ impl OpusMultistreamDecoder {
         for (stream_idx, sub_packet) in sub_packets.iter().enumerate() {
             let channels = self.stream_channels(stream_idx);
             let mut buf = vec![0.0f32; frame_size * channels];
-            let written = self.decoders[stream_idx].decode_float(sub_packet, &mut buf, fec)?;
+            let written = self.decoders[stream_idx].decode_float(frame_bytes(sub_packet, stream_idx + 1 == self.nb_streams), &mut buf, fec)?;
             if written != frame_size {
                 return Err(OpusError::InvalidPacket);
             }
@@ -306,6 +306,11 @@ impl OpusMultistreamDecoder {
 ///
 /// Parameters: full multistream `packet` and total `nb_streams`.
 /// Returns: borrowed sub-packet slices in stream order.
+///
+/// RFC 7845 gives each sub-packet self-delimited framing: its extent comes from
+/// parsing its own TOC, frame-count, per-frame sizes and padding, plus the extra
+/// size byte for the last frame. There is no leading length byte. The last
+/// sub-packet runs to the end of the packet.
 fn split_multistream_packet(packet: &[u8], nb_streams: usize) -> Result<Vec<&[u8]>, OpusError> {
     if nb_streams == 0 {
         return Err(OpusError::InvalidArgument("nb_streams"));
@@ -313,17 +318,21 @@ fn split_multistream_packet(packet: &[u8], nb_streams: usize) -> Result<Vec<&[u8
     if packet.is_empty() {
         return Ok(vec![packet; nb_streams]);
     }
+    // Every sub-packet costs at least two bytes, and the last one needs only the
+    // trailing size byte, matching libopus' length floor.
+    if packet.len() < 2 * nb_streams - 1 {
+        return Err(OpusError::InvalidPacket);
+    }
 
     let mut out = Vec::with_capacity(nb_streams);
     let mut offset = 0usize;
     for _stream_idx in 0..nb_streams.saturating_sub(1) {
-        let (packet_len, used) = parse_self_delimited_size(&packet[offset..])?;
-        offset += used;
-        if offset + packet_len > packet.len() {
+        let (_, len) = self_delimited_len(&packet[offset..]).ok_or(OpusError::InvalidPacket)?;
+        if len == 0 || offset + len > packet.len() {
             return Err(OpusError::InvalidPacket);
         }
-        out.push(&packet[offset..offset + packet_len]);
-        offset += packet_len;
+        out.push(&packet[offset..offset + len]);
+        offset += len;
     }
 
     if offset > packet.len() {
@@ -333,24 +342,105 @@ fn split_multistream_packet(packet: &[u8], nb_streams: usize) -> Result<Vec<&[u8
     Ok(out)
 }
 
-/// Parse one self-delimited multistream sub-packet length.
-///
-/// Parameters: encoded length `data`.
-/// Returns: tuple `(packet_len, bytes_used)`.
-fn parse_self_delimited_size(data: &[u8]) -> Result<(usize, usize), OpusError> {
-    if data.is_empty() {
-        return Err(OpusError::InvalidPacket);
-    }
+/// The bytes to hand to one stream's decoder. libopus passes each sub-packet to
+/// `opus_decode_native` whole, TOC and framing included, and the stream decoder
+/// parses the self-delimited framing itself: the TOC is part of the frame, so it
+/// cannot be dropped. Only the last sub-packet has no extra size byte, and its
+/// length is the remainder of the packet.
+fn frame_bytes(sub_packet: &[u8], _last: bool) -> &[u8] {
+    sub_packet
+}
 
-    let first = usize::from(data[0]);
+/// One RFC 7845 size: a byte below 252 is the size itself; otherwise the size is
+/// the next two bytes as a big-endian value and three bytes are consumed.
+fn parse_size(data: &[u8]) -> Option<(usize, usize)> {
+    let first = usize::from(*data.first()?);
     if first < 252 {
-        Ok((first, 1))
-    } else {
-        if data.len() < 2 {
-            return Err(OpusError::InvalidPacket);
-        }
-        Ok((first + (4 * usize::from(data[1])), 2))
+        return Some((first, 1));
     }
+    let second = *data.get(1)?;
+    let third = *data.get(2)?;
+    Some((usize::from(second) + (usize::from(third) << 8), 3))
+}
+
+/// Samples one Opus frame carries, from its TOC byte, reusing the packet parser's
+/// 48 kHz table.
+fn samples_per_frame(toc: u8) -> usize {
+    packet::samples_per_frame_48k(toc)
+}
+
+/// Length of one self-delimited sub-packet, mirroring libopus' parse of the TOC,
+/// frame count, VBR sizes, padding, and the extra last-frame size.
+/// Parameters: the sub-packet bytes `data`. Returns: `(frame bytes start, total
+/// length)`, or `None` when the framing is not self-delimited-valid. The frame
+/// bytes start after the extra size byte, which is not part of any frame.
+fn self_delimited_len(data: &[u8]) -> Option<(usize, usize)> {
+    let toc = *data.first()?;
+    let mut at = 1usize;
+    let mut len = data.len() - 1;
+    let framesize = samples_per_frame(toc);
+    let (count, cbr) = match toc & 3 {
+        0 => (1, false),
+        1 => (2, true),
+        2 => (2, false),
+        _ => {
+            if len < 1 {
+                return None;
+            }
+            let ch = data[at];
+            at += 1;
+            len -= 1;
+            let count = usize::from(ch & 0x3f);
+            if count == 0 || count * framesize > 5760 {
+                return None;
+            }
+            if ch & 0x40 != 0 {
+                loop {
+                    if len == 0 {
+                        return None;
+                    }
+                    let p = data[at];
+                    at += 1;
+                    len -= 1;
+                    let tmp = usize::from(if p == 255 { 254 } else { p });
+                    if tmp > len {
+                        return None;
+                    }
+                    // Padding is skipped: it is counted out of `len` and is not part
+                    // of any frame, which is all libopus uses it for.
+                    len -= tmp;
+                    if p != 255 {
+                        break;
+                    }
+                }
+            }
+            (count, ch & 0x80 != 0)
+        }
+    };
+    // Sizes of the frames before the last one.
+    let mut sized = 0usize;
+    let leading = if toc & 3 == 2 { 1 } else if cbr { 0 } else { count - 1 };
+    for _ in 0..leading {
+        let (sz, used) = parse_size(&data[at..])?;
+        at += used;
+        len -= used;
+        if sz > len {
+            return None;
+        }
+        sized += sz;
+    }
+    // Self-delimited framing carries the last frame's size explicitly.
+    let (last, used) = parse_size(&data[at..])?;
+    at += used;
+    len -= used;
+    if last > len {
+        return None;
+    }
+    let payload = if cbr { last * count } else { sized + last };
+    if payload > len {
+        return None;
+    }
+    Some((at, at + payload))
 }
 
 /// Copy one decoded i16 channel into the interleaved multistream output buffer.
@@ -429,15 +519,52 @@ fn zero_output_channel_f32(
 mod tests {
     use super::*;
 
-    /// Split one two-stream packet with a one-byte length prefix.
+    /// Build one self-delimited single-frame sub-packet. A single-frame packet has
+    /// no frame-count byte, so the framing is TOC, then the last-frame size, then
+    /// the payload. TOC 0x40 is a CELT-only 10 ms frame.
+    fn sub_packet(payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x40, payload.len() as u8];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Split one two-stream packet of self-delimited sub-packets.
     ///
     /// Parameters: none.
     /// Returns: nothing; panics on mismatch.
     #[test]
     fn split_two_stream_packet_with_short_prefix() {
-        let packet = [3u8, 10, 11, 12, 20, 21];
+        let mut packet = sub_packet(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+        packet.extend(sub_packet(&[20, 21, 22, 23]));
         let sub_packets = split_multistream_packet(&packet, 2).unwrap();
-        assert_eq!(sub_packets, vec![&[10, 11, 12][..], &[20, 21][..]]);
+        assert_eq!(sub_packets[0].len(), 12, "TOC + size + 10 payload bytes");
+        assert_eq!(sub_packets[1], &[0x40, 4, 20, 21, 22, 23][..]);
+    }
+
+    /// The sizes of both sub-packets must report the same frame length.
+    ///
+    /// Parameters: none.
+    /// Returns: nothing; panics on mismatch.
+    #[test]
+    fn sub_packets_report_the_same_frame_size() {
+        let mut packet = sub_packet(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+        packet.extend(sub_packet(&[20, 21, 22, 23]));
+        let sub_packets = split_multistream_packet(&packet, 2).unwrap();
+        for sub in sub_packets {
+            let samples = packet::parse_packet(sub).unwrap().samples_per_channel(48000);
+            assert_eq!(samples, 480, "a 10 ms frame is 480 samples");
+        }
+    }
+
+    /// A sub-packet whose declared payload runs past the packet is rejected.
+    ///
+    /// Parameters: none.
+    /// Returns: nothing; panics on mismatch.
+    #[test]
+    fn split_rejects_a_sub_packet_that_overruns_the_packet() {
+        // The first sub-packet claims a 20-byte frame inside a 5-byte packet.
+        let packet = [0x30u8, 20, 10, 11, 12];
+        assert!(matches!(split_multistream_packet(&packet, 2), Err(OpusError::InvalidPacket)));
     }
 
     /// Split one empty packet into PLC sub-packets for all streams.

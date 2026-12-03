@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use crate::services::Service;
 use super::dsp::{self, AdpcmContext, HISTORY};
 
 pub const WAVE_BUFFERS: usize = 4;
@@ -16,6 +19,7 @@ const UNUSED_SPLITTER: u32 = u32::MAX;
 const PCM_INT16: u8 = 2;
 const PCM_FLOAT: u8 = 5;
 const ADPCM: u8 = 6;
+const OPUS: u8 = 7;
 
 const PLAYED_COUNT_RESET_ON_LOOP: u16 = 1;
 const SKIP_SAMPLE_RATE_CONVERSION: u16 = 2;
@@ -134,6 +138,8 @@ struct Voice {
     index: usize,
     consumed: u32,
     offset: u32,
+    opus_consumed: u32,
+    opus_pending: [Vec<i16>; MAX_CHANNELS],
     played: u64,
     loops: i32,
     fraction: f32,
@@ -161,6 +167,7 @@ impl Voice {
         self.index = (self.index + 1) % WAVE_BUFFERS;
         self.loops = 0;
         self.consumed = self.consumed.wrapping_add(1);
+        self.opus_consumed = 0;
         if end_of_stream {
             self.played = 0;
         }
@@ -183,7 +190,10 @@ impl Voice {
                         *valid = true;
                     }
                 }
-                self.valid.iter().any(|&v| v)
+                // A decoded Opus packet can produce more samples than the frame
+                // asked for. Those live in opus_pending and must keep the voice
+                // alive past the end of its last wave buffer.
+                self.valid.iter().any(|&v| v) || !self.opus_pending[0].is_empty()
             }
             Play::Stopping => {
                 for b in 0..WAVE_BUFFERS {
@@ -195,6 +205,8 @@ impl Voice {
                     self.valid[b] = false;
                 }
                 self.offset = 0;
+                self.opus_consumed = 0;
+                self.opus_pending = Default::default();
                 self.played = 0;
                 self.loops = 0;
                 self.fraction = 0.0;
@@ -207,7 +219,7 @@ impl Voice {
         }
     }
 
-    fn fetch(&mut self, mem: &dyn Mem, count: usize, src: &mut [Vec<f32>], buffers_v2: bool) {
+    fn fetch(&mut self, mem: &dyn Mem, count: usize, src: &mut [Vec<f32>], buffers_v2: bool, decoder: Option<&dyn Service>) -> usize {
         let mut coefficients = [0i16; 16];
         if self.format == ADPCM
             && let Some(d) = mem.read(self.data_source, 32)
@@ -218,7 +230,22 @@ impl Voice {
         }
         let mut done = 0;
         for _ in 0..64 {
-            if done >= count || !self.valid[self.index] {
+            if done >= count {
+                break;
+            }
+            if self.format == OPUS && !self.opus_pending[0].is_empty() {
+                // Samples a decoded packet produced beyond the current frame are
+                // served first, even after the wave buffer has ended.
+                let take = (count - done).min(self.opus_pending[0].len());
+                for (c, s) in src.iter_mut().enumerate().take(self.channels) {
+                    s.extend(self.opus_pending[c].drain(..take).map(|v| v as f32));
+                }
+                done += take;
+                self.offset += take as u32;
+                self.played += take as u64;
+                continue;
+            }
+            if !self.valid[self.index] {
                 break;
             }
             let wb = self.buffers[self.index];
@@ -232,18 +259,25 @@ impl Voice {
             let in_loop = buffers_v2 && self.loops > 0 && wb.loop_start != 0 && wb.loop_end != 0 && wb.loop_start <= wb.loop_end;
             let (start, end) = if in_loop { (wb.loop_start, wb.loop_end) } else { (wb.start, wb.end) };
             let total = end.saturating_sub(start);
-            let want = (count - done).min(total.saturating_sub(self.offset) as usize);
-            let Some(got) = self.decode(mem, &wb, u64::from(start + self.offset), want, &coefficients, src) else {
+            // Opus wave buffer offsets are byte offsets, so the byte position is
+            // tracked in opus_consumed; the sample offset stays in self.offset.
+            let want = if self.format == OPUS { count - done } else { (count - done).min(total.saturating_sub(self.offset) as usize) };
+            let pos = if self.format == OPUS { u64::from(start) + u64::from(self.opus_consumed) } else { u64::from(start + self.offset) };
+            let Some(got) = self.decode(mem, &wb, pos, want, &coefficients, src, decoder) else {
                 self.offset = 0;
                 self.end_buffer();
                 continue;
             };
-            done += got;
-            self.offset += got as u32;
-            self.played += got as u64;
-            if self.offset >= total || got == 0 {
+            let n = got.min(count - done);
+            done += n;
+            self.offset += n as u32;
+            self.played += n as u64;
+            let finished = if self.format == OPUS { self.opus_consumed >= total } else { self.offset >= total };
+            if finished || got == 0 {
                 self.offset = 0;
+                self.opus_consumed = 0;
                 if wb.looping {
+                    self.opus_pending = Default::default();
                     self.loops += 1;
                     let limit = if buffers_v2 { wb.loop_count } else { -1 };
                     if limit >= 0 && (got == 0 || self.loops > limit) {
@@ -263,9 +297,10 @@ impl Voice {
         for s in src.iter_mut().take(self.channels) {
             s.resize(HISTORY + count, 0.0);
         }
+        done
     }
 
-    fn decode(&mut self, mem: &dyn Mem, wb: &WaveBuffer, pos: u64, want: usize, coefficients: &[i16; 16], src: &mut [Vec<f32>]) -> Option<usize> {
+    fn decode(&mut self, mem: &dyn Mem, wb: &WaveBuffer, pos: u64, want: usize, coefficients: &[i16; 16], src: &mut [Vec<f32>], decoder: Option<&dyn Service>) -> Option<usize> {
         if want == 0 {
             return Some(0);
         }
@@ -302,6 +337,54 @@ impl Voice {
                     s.resize(s.len() + n, 0.0);
                 }
                 (n > 0).then_some(n)
+            }
+            OPUS => {
+                // Each packet is an 8-byte header (big-endian packet size and the
+                // trailing range), then bytes the decoder consumes; the multistream
+                // payload starts with the 4-byte RFC 7845 prefix the decoder skips.
+                // A decoder object is required: without one this voice is silent.
+                // Packets are decoded until `want` samples are filled; samples a
+                // packet produces beyond that sit in opus_pending for the next
+                // fetch, and byte position advances in opus_consumed.
+                let decoder = decoder?;
+                let mut produced = 0;
+                // Wave buffer start/end are byte offsets inside the buffer, so the
+                // packet header lives at addr + offset, exactly like the PCM reads.
+                let mut at = wb.addr + pos;
+                let end = wb.addr + u64::from(wb.end);
+                while produced < want {
+                    let avail = self.opus_pending[0].len();
+                    if avail > 0 {
+                        let take = (want - produced).min(avail);
+                        for (c, s) in src.iter_mut().enumerate().take(channels) {
+                            s.extend(self.opus_pending[c].drain(..take).map(|v| v as f32));
+                        }
+                        produced += take;
+                        continue;
+                    }
+                    if at >= end {
+                        return None;
+                    }
+                    let head = mem.read(at, 8)?;
+                    let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+                    if size == 0 {
+                        return None;
+                    }
+                    let payload = mem.read(at + 8, size as u64)?;
+                    let samples = crate::services::hwopus::samples(&payload, self.sample_rate).ok()?;
+                    let pcm = decoder.decode(&payload, samples).ok()?;
+                    let d_channels = pcm.len() / samples.max(1) as usize;
+                    for c in 0..channels {
+                        if c < d_channels {
+                            self.opus_pending[c].extend(pcm[c..].chunks(d_channels).map(|f| f[0]));
+                        } else {
+                            self.opus_pending[c].extend(std::iter::repeat(0i16).take(samples as usize));
+                        }
+                    }
+                    at += 8 + size as u64;
+                    self.opus_consumed += 8 + size as u32;
+                }
+                Some(produced)
             }
             _ => {
                 for s in src.iter_mut().take(channels) {
@@ -401,6 +484,7 @@ pub struct State {
     buffers: Vec<f32>,
     src: Vec<Vec<f32>>,
     voice_out: Vec<Vec<f32>>,
+    decoder: Option<Arc<dyn Service>>,
     pub elapsed_frames: u64,
     trace: bool,
 }
@@ -419,9 +503,15 @@ impl State {
             buffers: Vec::new(),
             src: vec![Vec::new(); MAX_CHANNELS],
             voice_out: vec![vec![0.0; sizes.sample_count]; MAX_CHANNELS],
+            decoder: None,
             elapsed_frames: 0,
             trace,
         }
+    }
+
+    /// Set the object the voices use to decode Opus packets.
+    pub fn set_decoder(&mut self, decoder: Arc<dyn Service>) {
+        self.decoder = Some(decoder);
     }
 
     fn buffers_v2(&self) -> bool {
@@ -691,12 +781,13 @@ impl State {
             s.clear();
             s.extend_from_slice(&voice.history[c]);
         }
-        voice.fetch(mem, needed, &mut self.src, buffers_v2);
+        let decoder = self.decoder.clone();
+        let served = voice.fetch(mem, needed, &mut self.src, buffers_v2, decoder.as_deref());
         let mut fraction = voice.fraction;
         for c in 0..channels {
             let src = &self.src[c];
             fraction = dsp::resample(src, &mut self.voice_out[c][..n], ratio, voice.fraction);
-            voice.history[c].copy_from_slice(&src[src.len() - HISTORY..]);
+            voice.history[c].copy_from_slice(&src[served..served + HISTORY]);
         }
         voice.fraction = fraction;
 
@@ -867,6 +958,7 @@ fn trace_once(line: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::hwopus::{header, new_decoder, self_delimited};
     use std::collections::HashMap;
 
     struct Fake(HashMap<u64, Vec<u8>>);
@@ -998,4 +1090,150 @@ mod tests {
         s.update_voices(&voice(false, true, 200, 0), &mut out);
         assert_eq!(status(&out), (200, 1));
     }
+
+    fn opus_voice(new: bool, sent: bool, bytes: u32, channels: u32, play: u8) -> Vec<u8> {
+        let mut v = vec![0u8; VOICE_IN];
+        v[0x08] = new as u8;
+        v[0x09] = 1;
+        v[0x0a] = play;
+        v[0x0b] = OPUS;
+        put_u32(&mut v, 0x0c, 48000);
+        put_u32(&mut v, 0x18, channels);
+        put_u32(&mut v, 0x1c, 1.0f32.to_bits());
+        put_u32(&mut v, 0x20, 1.0f32.to_bits());
+        put_u32(&mut v, 0x3c, 1);
+        put_u32(&mut v, 0x58, 0);
+        put_u32(&mut v, 0x5c, UNUSED_SPLITTER);
+        let w = &mut v[0x60..0x60 + WAVE_BUFFER_IN];
+        w[0..8].copy_from_slice(&BUFFER.to_le_bytes());
+        w[8..16].copy_from_slice(&u64::from(bytes).to_le_bytes());
+        put_u32(w, 0x14, bytes);
+        w[0x1a] = sent as u8;
+        for b in 1..WAVE_BUFFERS {
+            v[0x60 + b * WAVE_BUFFER_IN + 0x1a] = 1;
+        }
+        v
+    }
+
+    #[test]
+    fn opus_voice_decodes_into_real_samples() {
+        // Four 10 ms mono packets in one Opus wave buffer, whose start/end are
+        // byte offsets. Real libopus encodes them and decodes them, and the
+        // decoded samples are the ground truth for the mixer.
+        let tone: Vec<i16> = (0..480).map(|i| ((i as i32) * 200).wrapping_mul(7) as i16).collect();
+        let mut stream = Vec::new();
+        let mut ground: Vec<i16> = Vec::new();
+        for k in 0..4 {
+            let mut encoder = libopus_sys::Encoder::new(48000, 1).unwrap();
+            let mut out = vec![0u8; 4000];
+            let len = encoder.encode(&tone, &mut out).unwrap();
+            let sub = if k < 3 { self_delimited(&out[..len]) } else { out[..len].to_vec() };
+            // Ground truth: the real libopus decoder. The mixer must serve exactly
+            // these samples through the decoder object.
+            let mut ffi = libopus_sys::Decoder::new(48000, 1, 0, 0, &[]).unwrap();
+            let mut want = vec![0i16; 480];
+            assert_eq!(ffi.decode(&sub, &mut want), 480, "libopus must accept the framing");
+            ground.extend_from_slice(&want);
+            stream.extend_from_slice(&header(&sub));
+        }
+        assert!(ground.iter().any(|&s| s != 0), "libopus ground truth must be non-silent");
+
+        let mut s = State::new(sizes());
+        graph(&mut s);
+        s.set_decoder(new_decoder(48000, 1, 0, 0));
+        let bytes = stream.len() as u32;
+        let mem = Fake(HashMap::from([(BUFFER, stream)]));
+        let mut out = vec![0u8; VOICE_OUT];
+        s.update_voices(&opus_voice(true, false, bytes, 1, 0), &mut out);
+
+        // Samples enter the mix at i16 scale with the 0.5 channel mix and the
+        // 1/32768 sink, so a served sample is exactly ground[k] / 65536. The
+        // resampler reads src[k+1], so the first frame starts two samples in.
+        let mut frame = Vec::new();
+        s.render(&mem, &mut frame);
+        assert_eq!(frame.len(), 240);
+        assert_eq!(frame[0], [0.0, 0.0]);
+        assert_eq!(frame[2], [ground[0] as f32 / 65536.0, 0.0]);
+        assert_eq!(frame[10], [ground[8] as f32 / 65536.0, 0.0]);
+        assert_eq!(frame[239], [ground[237] as f32 / 65536.0, 0.0]);
+        assert!(frame.iter().any(|f| f[0] != 0.0), "the mixer must not stay silent");
+        s.update_voices(&opus_voice(false, true, bytes, 1, 0), &mut out);
+        assert_eq!(status(&out), (240, 0));
+
+        // The packet produced 480 samples; the surplus comes from opus_pending,
+        // so frame 2 continues exactly where frame 1 stopped.
+        s.render(&mem, &mut frame);
+        assert_eq!(frame[0], [ground[238] as f32 / 65536.0, 0.0]);
+        s.update_voices(&opus_voice(false, true, bytes, 1, 0), &mut out);
+        assert_eq!(status(&out), (480, 0));
+
+        // The full stream is 4 packets = 1920 samples. Frames of 240 cover every
+        // byte: the buffer ends when its last byte is decoded, the samples a
+        // packet produced past the end are still served from pending, and the
+        // buffer counts as consumed once.
+        for _ in 0..6 {
+            s.render(&mem, &mut frame);
+            s.update_voices(&opus_voice(false, true, bytes, 1, 0), &mut out);
+        }
+        assert_eq!(status(&out), (1920, 1), "sample count must match the wave buffer bytes");
+    }
+
+    #[test]
+    fn multistream_opus_voice_decodes_every_channel() {
+        // Two 4-stream, 6-channel packets. Each stream carries its own tone so
+        // every channel must reach the mix with its own samples.
+        let mut stream = Vec::new();
+        let mut ground: Vec<i16> = Vec::new();
+        for _ in 0..2 {
+            let mut payload = vec![0x00, 0x01, 4, 0];
+            for s in 0..4 {
+                let tone: Vec<i16> = (0..480).map(|i| (s as i32 * 500 + i * 100) as i16).collect();
+                let mut encoder = libopus_sys::Encoder::new(48000, 1).unwrap();
+                let mut out = vec![0u8; 4000];
+                let len = encoder.encode(&tone, &mut out).unwrap();
+                // Streams 0..2 run to the next stream's start, so only the last
+                // stream packet is plain.
+                let sub = if s < 3 { self_delimited(&out[..len]) } else { out[..len].to_vec() };
+                payload.extend_from_slice(&sub);
+            }
+            // Ground truth: real libopus decodes the sub-packets after the prefix.
+            let mut ffi = libopus_sys::Decoder::new(48000, 6, 4, 0, &[0, 1, 2, 3, 255, 255]).unwrap();
+            let mut want = vec![0i16; 480 * 6];
+            assert_eq!(ffi.decode(&payload[4..], &mut want), 480);
+            ground.extend_from_slice(&want);
+            stream.extend_from_slice(&header(&payload));
+        }
+        assert!(ground.iter().any(|&s| s != 0), "libopus ground truth must be non-silent");
+
+        let mut s = State::new(sizes());
+        graph(&mut s);
+        s.set_decoder(new_decoder(48000, 6, 4, 0));
+        let bytes = stream.len() as u32;
+        let mem = Fake(HashMap::from([(BUFFER, stream)]));
+        let mut out = vec![0u8; VOICE_OUT];
+        s.update_voices(&opus_voice(true, false, bytes, 6, 0), &mut out);
+
+        // All six channels route to channel resource 0, so the sink's first input
+        // sums them at 0.5; channels 4 and 5 decode as silence.
+        let mix6 = |g: &[i16], k: usize| (g[6 * k] + g[6 * k + 1] + g[6 * k + 2] + g[6 * k + 3]) as f32 / 65536.0;
+        let mut frame = Vec::new();
+        s.render(&mem, &mut frame);
+        assert_eq!(frame[0], [0.0, 0.0]);
+        assert_eq!(frame[2], [mix6(&ground, 0), 0.0]);
+        assert_eq!(frame[10], [mix6(&ground, 8), 0.0]);
+        s.render(&mem, &mut frame);
+        assert_eq!(frame[0], [mix6(&ground, 238), 0.0]);
+        assert!(frame.iter().any(|f| f[0] != 0.0), "every stream must reach the mix");
+        s.update_voices(&opus_voice(false, true, bytes, 6, 0), &mut out);
+        assert_eq!(status(&out), (480, 0));
+
+        // The second packet ends the buffer; its surplus samples come from
+        // pending, and both packets are consumed byte for byte.
+        for _ in 0..2 {
+            s.render(&mem, &mut frame);
+            s.update_voices(&opus_voice(false, true, bytes, 6, 0), &mut out);
+        }
+        assert_eq!(status(&out), (960, 1), "sample count must match the wave buffer bytes");
+    }
 }
+
