@@ -178,7 +178,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let cost = opt(args, "--cost").unwrap_or(20.0);
     let frames = opt_usize(args, "--frames").unwrap_or(300).max(2);
     let interval = opt_usize(args, "--interval").unwrap_or(1).max(1);
-    let tail = if args.iter().any(|a| a == "--plain") { 0.0 } else { opt(args, "--tail").unwrap_or(1.5) };
+    let tail = if args.iter().any(|a| a == "--plain") { 0.0 } else { opt(args, "--tail").unwrap_or(SPIN_TAIL_NS as f64 / 1e6) };
     let tail_ns = (tail * 1e6) as u64;
     let sim = args.iter().any(|a| a == "--sim");
 

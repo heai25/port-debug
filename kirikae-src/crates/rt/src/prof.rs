@@ -189,3 +189,70 @@ pub fn snapshot() -> Vec<(String, [u64; CATS], u64, u64)> {
         .map(|s| (s.name.clone(), std::array::from_fn(|i| s.ns[i].load(Ordering::Relaxed)), s.simd.load(Ordering::Relaxed), s.ops.load(Ordering::Relaxed)))
         .collect()
 }
+
+/// Which recompiled guest functions burn the time. The scheduler poll point is a natural
+/// sampling tick (every POLL_INTERVAL guest instructions), so a sample is one PC per ~2048
+/// instructions. Category totals say native work dominates; this histogram names it.
+static PC_ON: AtomicBool = AtomicBool::new(false);
+static PC_PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+static PC_HIST: Mutex<Option<std::collections::BTreeMap<u64, u64>>> = Mutex::new(None);
+static PC_TOTAL: AtomicU64 = AtomicU64::new(0);
+static PC_PROC: std::sync::OnceLock<&'static crate::process::Process> = std::sync::OnceLock::new();
+
+pub fn enable_hotspots() {
+    let Some(v) = std::env::var_os("KIRIKAE_HOTSPOTS") else { return };
+    PC_ON.store(true, Ordering::Relaxed);
+    *PC_HIST.lock().unwrap() = Some(Default::default());
+    let _ = PC_PATH.set(if v == "1" { None } else { Some(std::path::PathBuf::from(v)) });
+}
+
+#[inline(always)]
+pub fn hotspots_on() -> bool {
+    PC_ON.load(Ordering::Relaxed)
+}
+
+pub fn sample_pc(pc: u64, p: &'static crate::process::Process) {
+    let _ = PC_PROC.set(p);
+    let total = PC_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(h) = &mut *PC_HIST.lock().unwrap() {
+        *h.entry(pc).or_insert(0) += 1;
+    }
+    // Print every 6000 samples: a menu frame costs ~20 ms, so this lands roughly every
+    // 400 frames and a 45 s run gets several snapshots at different scenes.
+    if total % 6000 == 0 {
+        print_hotspots(10);
+    }
+}
+
+pub fn hotspots(n: usize) -> Vec<(u64, u64)> {
+    let mut rows: Vec<(u64, u64)> = match &*PC_HIST.lock().unwrap() {
+        Some(h) => h.iter().map(|(a, c)| (*a, *c)).collect(),
+        None => return Vec::new(),
+    };
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1));
+    rows.truncate(n);
+    rows
+}
+
+pub fn print_hotspots(n: usize) {
+    let Some(p) = PC_PROC.get() else { return };
+    let total = PC_TOTAL.load(Ordering::Relaxed);
+    eprintln!("kirikae: hotspots, {total} samples of every {} guest instructions:", crate::sched::POLL_INTERVAL);
+    for (addr, c) in hotspots(n) {
+        eprintln!("kirikae:           {c:>6} {:>5.1}%  {}", 100.0 * c as f64 / total.max(1) as f64, p.describe(addr));
+    }
+}
+
+pub fn write_hotspots() {
+    let path = match PC_PATH.get() {
+        Some(Some(p)) => p.clone(),
+        _ => return,
+    };
+    let total = PC_TOTAL.load(Ordering::Relaxed);
+    let Some(p) = PC_PROC.get() else { return };
+    let text: String = hotspots(400)
+        .into_iter()
+        .map(|(addr, c)| format!("{c} {:>5.3}  {}\n", 100.0 * c as f64 / total.max(1) as f64, p.describe(addr)))
+        .collect();
+    let _ = std::fs::write(path, text);
+}

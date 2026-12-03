@@ -194,6 +194,9 @@ impl Cpu {
             return false;
         }
         self.budget = crate::sched::POLL_INTERVAL;
+        if crate::prof::hotspots_on() {
+            crate::prof::sample_pc(self.pc, self.process);
+        }
         crate::sched::yield_now(self)
     }
 

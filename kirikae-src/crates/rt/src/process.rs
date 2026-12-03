@@ -325,6 +325,7 @@ fn start_stats(p: &'static Process) {
             print_times(&mut last_times, frames - last_frames);
             crate::nvn::report(frames - last_frames);
             crate::prof::write_simd_hist();
+            crate::prof::write_hotspots();
             if let Some(path) = std::env::var_os("KIRIKAE_SIMD_HIST") {
                 let text: String = crate::prof::op_hist().iter().map(|(i, n)| format!("{} {n}
 ", kirikae_a64::Op::ALL.get(*i).map_or("?", |o| o.name()))).collect();
@@ -548,6 +549,9 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
     if std::env::var_os("KIRIKAE_STATS").is_some() {
         crate::prof::enable();
         start_stats(process);
+    }
+    if std::env::var_os("KIRIKAE_HOTSPOTS").is_some() {
+        crate::prof::enable_hotspots();
     }
     crate::nvn::install(process);
 
