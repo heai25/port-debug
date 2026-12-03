@@ -1,0 +1,8 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+
+# ---------------------------------------------------------------------------
+# Git LFS: the only tracked binaries are this repo's own debug tool, which is a
+# few MB. Nothing game-derived goes here — see .gitignore.
+# ---------------------------------------------------------------------------
+*.exe filter=lfs diff=lfs merge=lfs -text

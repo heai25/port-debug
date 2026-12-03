@@ -1,0 +1,680 @@
+
+. Update Cargo.toml
+
+Add rfd = "0.15" (Rusty File Dialogs) to your dependencies:
+toml
+[package]
+name = "kirikae-spy"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.29"
+rfd = "0.15"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+Use code with caution.
+
+2. Updated src/main.rs
+
+Replace src/main.rs with this complete version including the Shader Dump Folder Picker:
+rust
+use eframe::egui;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::mem::size_of;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED};
+use windows::Win32::System::Diagnostics::Debug::{
+    ContinueDebugEvent, DebugActiveProcess, DebugActiveProcessStop, GetThreadContext,
+    ReadProcessMemory, WaitForDebugEvent, CONTEXT, CONTEXT_ALL_AMD64, DEBUG_EVENT,
+    EXCEPTION_ACCESS_VIOLATION, EXCEPTION_DEBUG_EVENT,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Memory::{
+    VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_FREE, MEM_RESERVE,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, OpenThread, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ, THREAD_GET_CONTEXT,
+    THREAD_SUSPEND_RESUME,
+};
+
+struct DebugToggles {
+    catch_crashes: AtomicBool,
+    audit_shaders: AtomicBool,
+    warn_nan_risks: AtomicBool,
+    flag_black_swizzles: AtomicBool,
+}
+
+impl Default for DebugToggles {
+    fn default() -> Self {
+        Self {
+            catch_crashes: AtomicBool::new(true),
+            audit_shaders: AtomicBool::new(true),
+            warn_nan_risks: AtomicBool::new(true),
+            flag_black_swizzles: AtomicBool::new(true),
+        }
+    }
+}
+
+struct SharedLogger {
+    lines: Mutex<Vec<String>>,
+    file: Mutex<File>,
+    log_path: String,
+}
+
+impl SharedLogger {
+    fn new() -> Self {
+        let _ = fs::create_dir_all("logs");
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let log_path = format!("logs/kirikae_spy_{}.txt", ts);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .expect("Failed to create log file in ./logs/");
+        Self {
+            lines: Mutex::new(vec![format!("[INIT] Logging session to {}", log_path)]),
+            file: Mutex::new(file),
+            log_path,
+        }
+    }
+
+    fn log(&self, msg: impl Into<String>) {
+        let line = msg.into();
+        if let Ok(mut f) = self.file.lock() {
+            let _ = writeln!(f, "{}", line);
+            let _ = f.flush();
+        }
+        if let Ok(mut lines) = self.lines.lock() {
+            lines.push(line);
+            if lines.len() > 2000 {
+                let drain = lines.len() - 2000;
+                lines.drain(0..drain);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ProcessItem {
+    pid: u32,
+    name: String,
+}
+
+fn enumerate_processes() -> Vec<ProcessItem> {
+    let mut list = Vec::new();
+    unsafe {
+        if let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut entry = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snapshot, &mut entry).is_ok() {
+                loop {
+                    let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if entry.th32ProcessID > 4 && !name.is_empty() {
+                        list.push(ProcessItem {
+                            pid: entry.th32ProcessID,
+                            name,
+                        });
+                    }
+                    if Process32NextW(snapshot, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snapshot);
+        }
+    }
+    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    list
+}
+
+fn parse_hex_addr(s: &str) -> Option<usize> {
+    let clean = s.trim().trim_start_matches("0x").trim_start_matches("0X");
+    usize::from_str_radix(clean, 16).ok()
+}
+
+fn decode_tic_swizzle(sel: u32) -> &'static str {
+    match sel & 0x7 {
+        0 => "ZERO (0.0)",
+        1 => "R",
+        2 => "G",
+        3 => "B",
+        4 => "A",
+        5 => "ONE_INT (1)",
+        6 => "ONE_FLOAT (1.0)",
+        _ => "INVALID",
+    }
+}
+
+fn decode_maxwell_tic(words: &[u32; 8], logger: &SharedLogger, flag_black: bool) {
+    let format_id = words[0] & 0x7F;
+    let swiz_x = decode_tic_swizzle((words[0] >> 7) & 0x7);
+    let swiz_y = decode_tic_swizzle((words[0] >> 10) & 0x7);
+    let swiz_z = decode_tic_swizzle((words[0] >> 13) & 0x7);
+    let swiz_w = decode_tic_swizzle((words[0] >> 16) & 0x7);
+
+    let gpu_va = (((words[2] & 0xFFFF) as u64) << 32) | (words[1] as u64);
+    let header_type = (words[3] >> 29) & 0x7;
+    let gob_w = (words[3] >> 19) & 0x7;
+    let gob_h = (words[3] >> 22) & 0x7;
+
+    let width = (words[4] & 0xFFFF) + 1;
+    let tex_type = (words[4] >> 26) & 0xF;
+    let height = (words[5] & 0xFFFF) + 1;
+    let depth = ((words[5] >> 16) & 0x3FFF) + 1;
+    let max_mip = words[7] & 0xF;
+
+    logger.log(format!(
+        "[TIC] Words: {:08X} {:08X} {:08X} {:08X} | {:08X} {:08X} {:08X} {:08X}",
+        words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]
+    ));
+    logger.log(format!(
+        "[TIC] Fmt: 0x{:02X} | Type: {} | Hdr: {} | Dim: {}x{}x{} (Mips: {}) | GOB: {}x{} | VA: 0x{:012X}",
+        format_id, tex_type, header_type, width, height, depth, max_mip, gob_w, gob_h, gpu_va
+    ));
+    logger.log(format!(
+        "[TIC] Swizzle -> X(R): {} | Y(G): {} | Z(B): {} | W(A): {}",
+        swiz_x, swiz_y, swiz_z, swiz_w
+    ));
+
+    if flag_black
+        && swiz_x == "ZERO (0.0)"
+        && swiz_y == "ZERO (0.0)"
+        && swiz_z == "ZERO (0.0)"
+    {
+        logger.log("[TIC-WARN] RGB channels all map to ZERO -> surface will render solid BLACK!");
+    }
+}
+
+fn inspect_memory_page(pid: u32, addr: usize, logger: &SharedLogger) {
+    unsafe {
+        let Ok(proc_handle) = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid)
+        else {
+            logger.log(format!("[MEM-ERR] Cannot open PID {} (run as Admin).", pid));
+            return;
+        };
+
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let res = VirtualQueryEx(
+            proc_handle,
+            Some(addr as *const _),
+            &mut mbi,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        );
+        if res == 0 {
+            logger.log(format!("[MEM] VirtualQueryEx failed for 0x{:016X}", addr));
+            let _ = CloseHandle(proc_handle);
+            return;
+        }
+
+        let state_str = match mbi.State {
+            MEM_COMMIT => "MEM_COMMIT (Mapped & Backed)",
+            MEM_RESERVE => "MEM_RESERVE (Reserved Only - Unbacked!)",
+            MEM_FREE => "MEM_FREE (Unmapped)",
+            _ => "UNKNOWN",
+        };
+
+        logger.log(format!(
+            "[MEM] @ 0x{:016X} | Base: 0x{:016X} | Size: {} KB | State: {} | Prot: 0x{:X}",
+            addr,
+            mbi.BaseAddress as usize,
+            mbi.RegionSize / 1024,
+            state_str,
+            mbi.Protect.0
+        ));
+
+        if mbi.State == MEM_COMMIT {
+            let mut buf = [0u8; 64];
+            let mut read = 0;
+            if ReadProcessMemory(
+                proc_handle,
+                addr as *const _,
+                buf.as_mut_ptr() as *mut _,
+                buf.len(),
+                Some(&mut read),
+            )
+            .is_ok()
+            {
+                for chunk in buf[..read].chunks(16) {
+                    let hex: Vec<String> = chunk.iter().map(|b| format!("{:02X}", b)).collect();
+                    logger.log(format!("      {}", hex.join(" ")));
+                }
+            }
+        }
+        let _ = CloseHandle(proc_handle);
+    }
+}
+
+fn inspect_tic_range(pid: u32, base_addr: usize, count: usize, logger: &SharedLogger, flag_black: bool) {
+    unsafe {
+        let Ok(proc_handle) = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid)
+        else {
+            logger.log(format!("[TIC-ERR] Cannot open PID {} for VM read.", pid));
+            return;
+        };
+
+        for i in 0..count {
+            let addr = base_addr + i * 32;
+            let mut words = [0u32; 8];
+            let mut read = 0;
+            if ReadProcessMemory(
+                proc_handle,
+                addr as *const _,
+                words.as_mut_ptr() as *mut _,
+                32,
+                Some(&mut read),
+            )
+            .is_ok()
+                && read == 32
+            {
+                logger.log(format!("--- TIC Entry #{} (@ 0x{:016X}) ---", i, addr));
+                decode_maxwell_tic(&words, logger, flag_black);
+            } else {
+                logger.log(format!(
+                    "[TIC-ERR] Unmapped or unreadable 32 bytes at 0x{:016X}",
+                    addr
+                ));
+                break;
+            }
+        }
+        let _ = CloseHandle(proc_handle);
+    }
+}
+
+fn audit_shader_dir(base_dir: &str, logger: &SharedLogger, warn_nan: bool) {
+    let base = Path::new(base_dir);
+    // Support selecting either the root debug_dumps folder or the shaders subfolder directly
+    let shader_dir = if base.join("shaders").exists() {
+        base.join("shaders")
+    } else {
+        base.to_path_buf()
+    };
+
+    if !shader_dir.exists() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(&shader_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("spv") {
+                let glsl_path = path.with_extension("audited.glsl");
+                if glsl_path.exists() {
+                    continue;
+                }
+                let fname = path.file_name().unwrap_or_default().to_string_lossy();
+Use code with caution.
+if let Ok(val) = Command::new("spirv-val").arg(&path).output() {
+if !val.status.success() {
+logger.log(format!(
+"[SHADER-ERR] spirv-val failed for {}: {}",
+fname,
+String::from_utf8_lossy(&val.stderr).trim()
+));
+}
+}
+if let Ok(cross) = Command::new("spirv-cross")
+.arg(&path)
+.arg("--output")
+.arg(&glsl_path)
+.output()
+{
+if cross.status.success() && warn_nan {
+if let Ok(code) = fs::read_to_string(&glsl_path) {
+let has_hazard = code.contains("log2(") || code.contains("inversesqrt(");
+let has_guard = code.contains("isnan(");
+if has_hazard && !has_guard {
+logger.log(format!(
+"[SHADER-WARN] {} uses log2/inversesqrt without isnan() FMZ guard -> black-screen NaN risk!",
+fname
+));
+}
+}
+}
+}
+}
+}
+}
+}
+fn spawn_debugger_thread(
+pid: u32,
+stop_flag: Arc,
+toggles: Arc,
+logger: Arc,
+) {
+thread::spawn(move || {
+unsafe {
+if let Err(e) = DebugActiveProcess(pid) {
+logger.log(format!(
+"[ATTACH-ERR] Failed to attach to PID {}: {:?} (Try running as Admin)",
+pid, e
+));
+stop_flag.store(true, Ordering::SeqCst);
+return;
+}
+logger.log(format!("[ATTACH] Attached debugger to PID {}", pid));
+let mut event = DEBUG_EVENT::default();
+while !stop_flag.load(Ordering::SeqCst) {
+if WaitForDebugEvent(&mut event, 100).is_ok() {
+let mut status = DBG_CONTINUE;
+if event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT {
+let exc = &event.u.Exception;
+let code = exc.ExceptionRecord.ExceptionCode;
+if code == EXCEPTION_ACCESS_VIOLATION
+&& toggles.catch_crashes.load(Ordering::Relaxed)
+{
+let is_write = exc.ExceptionRecord.ExceptionInformation[0];
+let fault_addr = exc.ExceptionRecord.ExceptionInformation[1];
+logger.log(format!(
+"[CRASH] Access Violation (0xC0000005) | TID: {} | {} @ 0x{:016X}",
+event.dwThreadId,
+if is_write == 1 { "WRITE" } else { "READ" },
+fault_addr
+));
+inspect_memory_page(pid, fault_addr, &logger);
+if let Ok(th) =
+OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, false, event.dwThreadId)
+{
+let mut ctx = CONTEXT {
+ContextFlags: CONTEXT_ALL_AMD64,
+..Default::default()
+};
+if GetThreadContext(th, &mut ctx).is_ok() {
+logger.log(format!(
+"        RIP: 0x{:016X} | RSP: 0x{:016X} | RAX: 0x{:016X} | RCX: 0x{:016X}",
+ctx.Rip, ctx.Rsp, ctx.Rax, ctx.Rcx
+));
+}
+let _ = CloseHandle(th);
+}
+status = DBG_EXCEPTION_NOT_HANDLED;
+} else if exc.dwFirstChance != 0 {
+status = DBG_EXCEPTION_NOT_HANDLED;
+}
+}
+let _ = ContinueDebugEvent(event.dwProcessId, event.dwThreadId, status);
+}
+}
+let _ = DebugActiveProcessStop(pid);
+logger.log(format!("[DETACH] Detached from PID {}", pid));
+}
+});
+}
+struct KirikaeSpyApp {
+processes: Vec,
+process_filter: String,
+selected_pid: Option,
+attached_pid: Option,
+stop_flag: Option<Arc>,
+shared_dump_dir: Arc<Mutex>,
+mem_addr_input: String,
+tic_addr_input: String,
+tic_count_input: String,
+toggles: Arc,
+logger: Arc,
+}
+impl KirikaeSpyApp {
+fn new() -> Self {
+let toggles = Arc::new(DebugToggles::default());
+let logger = Arc::new(SharedLogger::new());
+let shared_dump_dir = Arc::new(Mutex::new("./debug_dumps".to_string()));
+let t_clone = toggles.clone();
+let l_clone = logger.clone();
+let dir_clone = shared_dump_dir.clone();
+thread::spawn(move || loop {
+if t_clone.audit_shaders.load(Ordering::Relaxed) {
+let current_dir = dir_clone.lock().map(|d| d.clone()).unwrap_or_default();
+audit_shader_dir(
+&current_dir,
+&l_clone,
+t_clone.warn_nan_risks.load(Ordering::Relaxed),
+);
+}
+thread::sleep(Duration::from_millis(800));
+});
+Self {
+processes: enumerate_processes(),
+process_filter: String::new(),
+selected_pid: None,
+attached_pid: None,
+stop_flag: None,
+shared_dump_dir,
+mem_addr_input: "0x100000000".to_string(),
+tic_addr_input: "0x102800000".to_string(),
+tic_count_input: "8".to_string(),
+toggles,
+logger,
+}
+}
+}
+impl eframe::App for KirikaeSpyApp {
+fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+ctx.request_repaint_after(Duration::from_millis(200));
+if let Some(flag) = &self.stop_flag {
+if flag.load(Ordering::SeqCst) {
+self.attached_pid = None;
+self.stop_flag = None;
+}
+}
+egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
+ui.add_space(4.0);
+ui.horizontal(|ui| {
+ui.heading("Kirikae-Spy | MPR Runtime Inspector");
+ui.separator();
+ui.label(format!("Log file: {}", self.logger.log_path));
+});
+ui.add_space(4.0);
+});
+egui::SidePanel::left("controls_panel")
+.min_width(325.0)
+.show(ctx, |ui| {
+ui.add_space(6.0);
+ui.strong("1. Target Application Selector");
+ui.horizontal(|ui| {
+ui.label("Filter:");
+ui.text_edit_singleline(&mut self.process_filter);
+if ui.button("Refresh").clicked() {
+self.processes = enumerate_processes();
+}
+});
+let selected_label = self
+.selected_pid
+.and_then(|pid| self.processes.iter().find(|p| p.pid == pid))
+.map(|p| format!("{} (PID {})", p.name, p.pid))
+.unwrap_or_else(|| "Select running process...".to_string());
+egui::ComboBox::from_id_salt("proc_selector")
+.selected_text(selected_label)
+.width(305.0)
+.show_ui(ui, |ui| {
+let filter = self.process_filter.to_lowercase();
+for proc in &self.processes {
+if filter.is_empty() || proc.name.to_lowercase().contains(&filter) {
+let label = format!("{} (PID {})", proc.name, proc.pid);
+ui.selectable_value(&mut self.selected_pid, Some(proc.pid), label);
+}
+}
+});
+ui.horizontal(|ui| {
+if self.attached_pid.is_none() {
+let can_attach = self.selected_pid.is_some();
+if ui
+.add_enabled(can_attach, egui::Button::new("Attach Debugger"))
+.clicked()
+{
+if let Some(pid) = self.selected_pid {
+let stop = Arc::new(AtomicBool::new(false));
+spawn_debugger_thread(
+pid,
+stop.clone(),
+self.toggles.clone(),
+self.logger.clone(),
+);
+self.attached_pid = Some(pid);
+self.stop_flag = Some(stop);
+}
+}
+} else if ui.button("Detach Debugger").clicked() {
+if let Some(flag) = &self.stop_flag {
+flag.store(true, Ordering::SeqCst);
+}
+self.attached_pid = None;
+self.stop_flag = None;
+}
+});
+ui.separator();
+ui.strong("2. Shader Dump Folder");
+let mut current_dir = self
+.shared_dump_dir
+.lock()
+.map(|d| d.clone())
+.unwrap_or_default();
+ui.horizontal(|ui| {
+if ui
+.add(egui::TextEdit::singleline(&mut current_dir).desired_width(215.0))
+.changed()
+{
+if let Ok(mut d) = self.shared_dump_dir.lock() {
+*d = current_dir.clone();
+}
+}
+if ui.button("Browse...").clicked() {
+if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+let path_str = folder.display().to_string();
+if let Ok(mut d) = self.shared_dump_dir.lock() {
+*d = path_str.clone();
+}
+self.logger
+.log(format!("[CFG] Shader audit directory set to: {}", path_str));
+}
+}
+});
+ui.separator();
+ui.strong("3. Diagnostic Toggles");
+let mut c_crash = self.toggles.catch_crashes.load(Ordering::Relaxed);
+if ui
+.checkbox(&mut c_crash, "Catch Access Violations (0xC0000005)")
+.changed()
+{
+self.toggles.catch_crashes.store(c_crash, Ordering::Relaxed);
+}
+let mut c_shader = self.toggles.audit_shaders.load(Ordering::Relaxed);
+if ui
+.checkbox(&mut c_shader, "Auto-Audit Dumped SPIR-V Shaders")
+.changed()
+{
+self.toggles.audit_shaders.store(c_shader, Ordering::Relaxed);
+}
+let mut c_nan = self.toggles.warn_nan_risks.load(Ordering::Relaxed);
+if ui
+.checkbox(&mut c_nan, "Flag Unguarded log2/rsqrt NaN Hazards")
+.changed()
+{
+self.toggles.warn_nan_risks.store(c_nan, Ordering::Relaxed);
+}
+let mut c_swiz = self.toggles.flag_black_swizzles.load(Ordering::Relaxed);
+if ui
+.checkbox(&mut c_swiz, "Warn on All-ZERO RGB TIC Swizzles")
+.changed()
+{
+self.toggles
+.flag_black_swizzles
+.store(c_swiz, Ordering::Relaxed);
+}
+ui.separator();
+ui.strong("4. Live Memory & NVN TIC Inspector");
+let active_pid = self.attached_pid.or(self.selected_pid);
+ui.horizontal(|ui| {
+ui.label("Mem Hex:");
+ui.add(egui::TextEdit::singleline(&mut self.mem_addr_input).desired_width(135.0));
+if ui
+.add_enabled(active_pid.is_some(), egui::Button::new("Query Page"))
+.clicked()
+{
+if let (Some(pid), Some(addr)) =
+(active_pid, parse_hex_addr(&self.mem_addr_input))
+{
+inspect_memory_page(pid, addr, &self.logger);
+} else {
+self.logger.log("[ERR] Invalid hex address for memory query.");
+}
+}
+});
+ui.horizontal(|ui| {
+ui.label("TIC Base:");
+ui.add(egui::TextEdit::singleline(&mut self.tic_addr_input).desired_width(115.0));
+ui.label("Cnt:");
+ui.add(egui::TextEdit::singleline(&mut self.tic_count_input).desired_width(35.0));
+if ui
+.add_enabled(active_pid.is_some(), egui::Button::new("Dump TIC"))
+.clicked()
+{
+if let (Some(pid), Some(addr), Ok(cnt)) = (
+active_pid,
+parse_hex_addr(&self.tic_addr_input),
+self.tic_count_input.parse::(),
+) {
+inspect_tic_range(
+pid,
+addr,
+cnt.min(64),
+&self.logger,
+self.toggles.flag_black_swizzles.load(Ordering::Relaxed),
+);
+} else {
+self.logger.log("[ERR] Invalid hex address or count for TIC dump.");
+}
+}
+});
+});
+egui::CentralPanel::default().show(ctx, |ui| {
+ui.horizontal(|ui| {
+ui.strong("Live Diagnostic Log (Auto-saved to ./logs/*.txt)");
+if ui.button("Clear Window").clicked() {
+if let Ok(mut lines) = self.logger.lines.lock() {
+lines.clear();
+}
+}
+});
+ui.separator();
+egui::ScrollArea::vertical()
+.auto_shrink([false; 2])
+.stick_to_bottom(true)
+.show(ui, |ui| {
+if let Ok(lines) = self.logger.lines.lock() {
+for line in lines.iter() {
+ui.monospace(line);
+}
+}
+});
+});
+}
+}
+fn main() -> eframe::Result<()> {
+let options = eframe::NativeOptions {
+viewport: egui::ViewportBuilder::default().with_inner_size([1080.0, 660.0]),
+..Default::default()
+};
+eframe::run_native(
+"Kirikae-Spy",
+options,
+Box::new(|_cc| Ok(Box::new(KirikaeSpyApp::new()))),
+)
+}

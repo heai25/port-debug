@@ -1,0 +1,81 @@
+# ---------------------------------------------------------------------------
+# Game content: NEVER belongs in this repository.
+# Metroid Prime Remastered (or any other game) is copyrighted and cannot be
+# distributed here. This covers the decrypted ExeFS image, ROMFS, NSOs, saves,
+# keys and everything derived from a dump.
+# ---------------------------------------------------------------------------
+games/
+*.exe.before-refine
+
+# Decrypted / dumped Switch content
+exefs.bin
+romfs/
+romfs.bin
+*.nsp
+*.nsz
+*.ncz
+*.xci
+*.xcz
+*.nca
+*.dnsp
+*.nro
+*.nso
+*.pfs0
+*.tik
+prod.keys
+title.keys
+*.keys
+
+# ---------------------------------------------------------------------------
+# Runtime output from playing the recompiled game. These contain or derive from
+# copyrighted game data (dumped video streams, textures, shader blobs) and are
+# regenerable by rerunning with KIRIKAE_* capture switches on.
+# ---------------------------------------------------------------------------
+debug_dumps/
+
+# The GUI's local game library: it records where your own decrypted dump lives
+# (the "source" .nsp path) and the build stats derived from it. Per-machine
+# state that names copyrighted content, so it stays local.
+library.json
+
+*.h264
+*.annexb.h264
+*.spv
+*.ppm
+*.profile
+*.profile.guest
+*.seeds.profile
+*.coverage.json
+*.coverage.json.*
+*-coverage/
+saves/
+dumps/
+frames/
+*.log
+
+# ---------------------------------------------------------------------------
+# Build output and binaries — rebuildable, not source.
+# The two .exe files at the top level are your own debug tool; they are tracked
+# via Git LFS (see .gitattributes) rather than rebuilt by strangers.
+# ---------------------------------------------------------------------------
+target/
+**/target/
+*-build/
+dist/
+*.pdb
+*.rlib
+*.rmeta
+*.o
+*.lib
+*.dll
+
+# Local tooling / editor state
+__pycache__/
+*.pyc
+.venv/
+.claude/
+side-session-notes/
+.vscode/
+
+# Working copy of this folder kept for the GUI's own use; not tracked.
+switch-recomp-with-debug-tool/

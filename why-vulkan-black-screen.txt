@@ -1,0 +1,19 @@
+
+1. Maxwell Shader Math Rules (Why Desktop Vulkan Turns Black)
+
+Standard desktop Vulkan (SPIR-V) enforces strict IEEE-754 arithmetic. NVIDIA's Maxwell architecture (used in the Switch) uses legacy DirectX/Shader Model 5 non-IEEE rules on specific opcode flags. In Retro Studios' PBR shaders, this difference causes the 3D scene pass to output NaN, which blends to solid black (0.0).
+
+The 4 Critical Maxwell Math Behaviors
+
+1. FMZ (Flush-to-Zero + Zero-Wins Multiplication):
+	• Maxwell Rule: On FMUL and FFMA instructions with the FMZ modifier set (or default DX9/SM5 mode), anything multiplied by 0.0 equals 0.0—even 0.0 * ±Inf = 0.0 and 0.0 * NaN = 0.0. Subnormal numbers (|x| < 1.17549435e-38) are also flushed to 0.0.
+	• IEEE-754 SPIR-V Rule: 0.0 * ±Inf = NaN.
+	• Where MPR hits it: Specular power calculations (pow(NdotH, roughness) -> exp2(log2(NdotH) * roughness)). When NdotH == 0.0 (unlit back-facing surface) and roughness == 0.0, Maxwell computes log2(0.0) = -Inf, then -Inf * 0.0 = 0.0, then exp2(0.0) = 1.0. Desktop Vulkan computes -Inf * 0.0 = NaN, poisoning the entire pixel.
+2. MUFU (Multi-Function Unit) Special Functions:
+	• MUFU.LG2 (\(\log _{2}x\)): For x = 0, returns -∞. For x < 0, returns NaN.
+	• MUFU.RSQ (\(1 / \sqrt{x}\)): For x = 0, returns +∞. When multiplied by 0.0 in a normalizer (v * rsqrt(dot(v, v)) on a zero vector), Maxwell's FMZ produces 0.0, whereas SPIR-V produces NaN.
+	• MUFU.EX2 (\(2^{x}\)): Clamps huge negative inputs to 0.0 and huge positive inputs to +∞.
+3. .SAT (Saturate Modifier):
+	• Appended to FADD, FMUL, FFMA, etc. Clamps output strictly to [0.0, 1.0]. Crucially, on Maxwell, .SAT turns NaN into 0.0. In standard GLSL/SPIR-V, clamp(NaN, 0.0, 1.0) often propagates NaN depending on GPU vendor!
+4. FSETP (Floating-Point Set Predicate) U (Unordered) vs Ordered:
+	• Maxwell comparisons (LT, EQ, GT, LE, NE, GE) have an unordered bit (LTU, EQU, etc.). Ordered comparisons return false if either operand is NaN; unordered (U) return true if either operand is NaN.

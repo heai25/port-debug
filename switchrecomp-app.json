@@ -1,0 +1,32 @@
+{
+  "dumps_dir": "",
+  "sudachi_off": false,
+  "vsync": true,
+  "stats": false,
+  "handheld": false,
+  "seed": true,
+  "fast_regs": false,
+  "linker": "auto",
+  "debug": {
+    "dir": "debug_dumps",
+    "crash": true,
+    "shaders": true,
+    "sanitize": false,
+    "textures": true,
+    "names": true,
+    "h264": true,
+    "nvn": true,
+    "validation": false,
+    "spirv": false,
+    "video": true,
+    "trace_gpu": false,
+    "trace_svc": false,
+    "strict_ipc": false,
+    "fault_peek": true,
+    "white": false,
+    "no_cull": false,
+    "partial": false,
+    "trace_ro": true,
+    "trace_starve": true
+  }
+}

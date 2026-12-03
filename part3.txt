@@ -1,0 +1,20 @@
+
+part 3: Quick PowerShell Run Commands
+
+Use these exact commands once your AI agent finishes implementing Part 1:
+powershell
+# 1. General diagnostic run (Crash breadcrumbs + Vulkan validation + Info logs)
+$env:VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation"
+$env:RUST_BACKTRACE="1"
+$env:RUST_LOG="info,kirikae_rt=debug"
+cargo run --release --bin <your_target> -- "<path_to_mpr_dump>"
+
+# 2. Test if black 3D world is caused by Maxwell NaN/FMZ math
+$env:KIRIKAE_SHADER_SANITIZE="1"
+cargo run --release --bin <your_target> -- "<path_to_mpr_dump>"
+
+# 3. Dump all shaders, textures, and H.264 video packets for offline inspection
+$env:KIRIKAE_DUMP_SHADERS="1"
+$env:KIRIKAE_DUMP_TEXTURES="1"
+$env:KIRIKAE_DUMP_H264="1"
+cargo run --release --bin <your_target> -- "<path_to_mpr_dump>"

@@ -1,0 +1,3 @@
+[submodule "kirikae-src"]
+	path = kirikae-src
+	url = https://github.com/Cor3Duo/kirikae.git

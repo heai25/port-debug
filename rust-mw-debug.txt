@@ -1,0 +1,207 @@
+
+3. Standalone Rust External Debugger (kirikae-spy)
+
+Here is a complete, standalone Rust CLI tool you can build separately and attach to your running Metroid Prime Remastered process (PID or .exe name) on Windows. It uses Windows Debug/Memory APIs to:
+1. Attach to the target process and catch 0xC0000005 Access Violations live (printing registers and faulting addresses).
+2. Scan guest/process memory regions to verify mapped NVN pools and texture descriptors.
+3. Watch your debug_dumps/ directory in real time and automatically run spirv-val + spirv-cross on newly emitted shaders, flagging any log2/rsqrt/fmul patterns missing NaN/.SAT guards.
+
+Cargo.toml
+
+toml
+[package]
+name = "kirikae-spy"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+Use code with caution.
+
+src/main.rs
+
+rust
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+use windows::Win32::Foundation::{CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, HANDLE};
+use windows::Win32::System::Diagnostics::Debug::{
+    ContinueDebugEvent, DebugActiveProcess, DebugActiveProcessStop, GetThreadContext,
+    ReadProcessMemory, WaitForDebugEvent, CONTEXT, CONTEXT_ALL_AMD64, DEBUG_EVENT,
+    EXCEPTION_ACCESS_VIOLATION, EXCEPTION_DEBUG_EVENT,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{OpenThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
+
+fn find_pid_by_name(target_name: &str) -> Option<u32> {
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case(target_name) {
+                    let _ = CloseHandle(snapshot);
+                    return Some(entry.th32ProcessID);
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        None
+    }
+}
+
+fn audit_shader_dir(dump_dir: &str) {
+    let shader_dir = Path::new(dump_dir).join("shaders");
+    if !shader_dir.exists() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(&shader_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("spv") {
+                let glsl_path = path.with_extension("audited.glsl");
+                if glsl_path.exists() {
+                    continue;
+                }
+                // 1. Validate SPIR-V
+                if let Ok(val) = Command::new("spirv-val").arg(&path).output() {
+                    if !val.status.success() {
+                        eprintln!(
+                            "[SHADER-ERR] Validation failed for {:?}:\n{}",
+                            path.file_name().unwrap(),
+                            String::from_utf8_lossy(&val.stderr)
+                        );
+                    }
+                }
+                // 2. Decompile & scan for unguarded Maxwell NaN hazards
+                if let Ok(cross) = Command::new("spirv-cross")
+                    .arg(&path)
+                    .arg("--output")
+                    .arg(&glsl_path)
+                    .output()
+                {
+                    if cross.status.success() {
+                        if let Ok(code) = fs::read_to_string(&glsl_path) {
+                            let has_log2 = code.contains("log2(");
+                            let has_rsq = code.contains("inversesqrt(");
+                            let has_nan_guard = code.contains("isnan(");
+                            if (has_log2 || has_rsq) && !has_nan_guard {
+                                println!(
+                                    "[SHADER-WARN] {:?} uses log2/inversesqrt WITHOUT isnan() FMZ guard -> high black-screen NaN risk!",
+                                    path.file_name().unwrap()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn dump_crash_context(pid: u32, tid: u32, fault_addr: usize, is_write: usize) {
+    println!("\n==================== ACCESS VIOLATION CAUGHT ====================");
+    println!(
+        "PID: {} | TID: {} | Operation: {} | Fault Address: 0x{:016X}",
+        pid,
+        tid,
+        if is_write == 1 { "WRITE" } else { "READ" },
+        fault_addr
+    );
+    unsafe {
+        if let Ok(thread) = OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, false, tid) {
+            let mut ctx = CONTEXT {
+                ContextFlags: CONTEXT_ALL_AMD64,
+                ..Default::default()
+            };
+            if GetThreadContext(thread, &mut ctx).is_ok() {
+                println!(
+                    "RIP: 0x{:016X} | RSP: 0x{:016X} | RBP: 0x{:016X}",
+                    ctx.Rip, ctx.Rsp, ctx.Rbp
+                );
+                println!(
+                    "RAX: 0x{:016X} | RBX: 0x{:016X} | RCX: 0x{:016X} | RDX: 0x{:016X}",
+                    ctx.Rax, ctx.Rbx, ctx.Rcx, ctx.Rdx
+                );
+                println!(
+                    "RSI: 0x{:016X} | RDI: 0x{:016X} | R8 : 0x{:016X} | R9 : 0x{:016X}",
+                    ctx.Rsi, ctx.Rdi, ctx.R8, ctx.R9
+                );
+            }
+            let _ = CloseHandle(thread);
+        }
+    }
+    println!("=================================================================\n");
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!("Usage: kirikae-spy <process.exe | PID> [debug_dumps_dir]");
+        std::process::exit(1);
+    }
+
+    let target = &args[1];
+    let dump_dir = args.get(2).map(|s| s.as_str()).unwrap_or("./debug_dumps");
+
+    let pid = target
+        .parse::<u32>()
+        .ok()
+        .or_else(|| find_pid_by_name(target))
+        .expect("Could not find target process by PID or executable name");
+
+    println!("[kirikae-spy] Attaching to PID {}...", pid);
+    unsafe {
+        DebugActiveProcess(pid).expect("Failed to attach to process (try running as Admin)");
+    }
+
+    // Background thread: continuously audits dumped shaders for Maxwell NaN hazards
+    let dir_clone = dump_dir.to_string();
+    thread::spawn(move || loop {
+        audit_shader_dir(&dir_clone);
+        thread::sleep(Duration::from_millis(750));
+    });
+
+    println!("[kirikae-spy] Attached! Watching for crashes and auditing shaders in '{}'...", dump_dir);
+
+    let mut event = DEBUG_EVENT::default();
+    loop {
+        unsafe {
+            if WaitForDebugEvent(&mut event, 100).is_ok() {
+                let mut status = DBG_CONTINUE;
+                if event.dwDebugEventCode == EXCEPTION_DEBUG_EVENT {
+                    let exc = &event.u.Exception;
+                    let code = exc.ExceptionRecord.ExceptionCode;
+                    if code == EXCEPTION_ACCESS_VIOLATION {
+                        let is_write = exc.ExceptionRecord.ExceptionInformation[0];
+                        let fault_addr = exc.ExceptionRecord.ExceptionInformation[1];
+                        dump_crash_context(pid, event.dwThreadId, fault_addr, is_write);
+                        status = DBG_EXCEPTION_NOT_HANDLED;
+                    } else if exc.dwFirstChance != 0 {
+                        status = DBG_EXCEPTION_NOT_HANDLED;
+                    }
+                }
+                let _ = ContinueDebugEvent(event.dwProcessId, event.dwThreadId, status);
+            }
+        }
+    }
+}

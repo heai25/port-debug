@@ -1,0 +1,41 @@
+
+Part 2: Technical Reference for Fixing Each Metroid Prime Remastered Bug
+
+Once your AI builds the tools above, use these exact technical checks to diagnose and fix each failure mode yourself:
+
+1. Fixing Black 3D Geometry (Maxwell FMZ & Shader NaNs)
+
+• Why Retro Studios' shaders produce NaNs on PC: Nintendo Switch's Maxwell GPU supports FMZ (Flush-to-Zero) and non-IEEE multiplication where 0.0 * ±Inf = 0.0 and 0.0 * NaN = 0.0 on specific opcodes (FMUL.FTZ, FFMA.FTZ, MUFU.LG2, MUFU.RSQ). Standard desktop Vulkan SPIR-V follows strict IEEE-754 rules where log2(0.0) * 0.0 evaluates to -Inf * 0.0 = NaN, poisoning the entire pixel output to black.
+• How to pinpoint the exact instruction:
+	1. Confirm with KIRIKAE_SHADER_SANITIZE=1. If 3D geometry renders, NaN math is confirmed.
+	2. Run spirv-cross ./debug_dumps/shaders/<hash>_frag.spv --output frag.glsl on the shader identified in RenderDoc.
+	3. Find the log2(, inversesqrt(, or pow( call in frag.glsl, match its line/register back to <hash>_frag.maxwell.txt, and update translate.rs to clamp inputs (max(x, 1e-38)) or apply FMZ zero-multiplication semantics for that Maxwell opcode.
+
+2. Fixing Texture Corruption & Missing Surface Details
+
+• Why textures break in MPR: Retro Studios uses dynamic texture pools and compressed ASTC formats (ASTC_4x4, ASTC_6x6, ASTC_8x8) plus BC1–BC7.
+• How to pinpoint using RenderDoc + tex_trace.log:
+	1. Open RenderDoc -> Texture Viewer -> Inputs on a 3D mesh draw call. Thanks to VK_DEBUG_UTILS_OBJECT_NAME_EXT, you will see the exact NVN guest address in the texture title.
+	2. If the texture is solid black/white or missing: Check tex_trace.log for that guest VA to see if ImageKey missed due to a mismatched mipmap count, array layer count, or unaligned memory pool offset.
+	3. If colors are swapped (e.g., blue/red inverted or alpha in RGB): Check the NVN TextureView swizzle mapping (x, y, z, w) against your VkComponentMapping.
+	4. If ASTC textures look scrambled/diagonal: Verify your CPU ASTC decoder calculates block counts using ceiling division: blocks_x = (width + block_w - 1) / block_w and uploads tight row pitch (bufferRowLength = 0) in VkBufferImageCopy.
+
+3. Fixing Intro Video Hangs (Native: 16 / 16384 in OpenH264)
+
+• Why OpenH264 rejects Host1x buffers:
+	• Error 16384 (dsNoParamSets): OpenH264 received a video slice (NAL 5 or NAL 1) before receiving valid SPS (NAL 7) and PPS (NAL 8) parameter sets.
+	• Error 16 (dsBitstreamError): The buffer still has 4-byte big-endian MP4/AVCC length prefixes (00 00 01 4A ...) instead of Annex-B start codes (00 00 00 01 ...), or multiple NAL units were concatenated without a 00 00 00 01 delimiter between them.
+• How to verify in nal_trace.log:
+	1. Check the first three lines of nal_trace.log. They must show NAL 7 (SPS), then NAL 8 (PPS), then NAL 5 (IDR).
+	2. If SPS/PPS arrive in a separate Host1x setup buffer before frame decoding starts, cache them inside your H264Decoder struct and prepend 00 00 00 01 <SPS> 00 00 00 01 <PPS> immediately before every NAL 5 IDR keyframe passed to decoder.decode().
+
+4. Fixing 0xC0000005 Crashes & nvnSyncWait Deadlocks
+
+• Unmapped Guest Pointer (0xC0000005):
+	1. Open crash_report.txt and check the faulting address:
+		• Near 0x0000000000000000–0x000000000000FFFF: Null pointer dereference in lifted code—check the last HleService call in the 64-item breadcrumb trail; a stubbed nn::* service likely returned 0 instead of writing a valid handle/pointer to an output buffer.
+		• Inside guest address space (0x1000000000+): An unmapped NVN memory pool or dynamically allocated heap region that was not registered in your page table.
+• Deadlock on nvnSyncWait / Horizon Event:
+	1. Launch via VS Code (F5 with CodeLLDB), wait for the freeze, and click Pause.
+	2. Look at the thread blocked inside nvnSyncWait or svcWaitSynchronization.
+	3. Switch to the other active worker threads in the Call Stack panel—the thread sitting inside an unimplemented log or spinning in a while loop is the producer that failed to signal the sync fence.
