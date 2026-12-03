@@ -1,0 +1,23 @@
+{
+  "games": [
+    {
+      "name": "<your-game-name>",
+      "title": "<your game title>",
+      "title_id": "<YOUR_TITLE_ID>",
+      "version": "1.0.0",
+      "source": "<your-dump-folder>\\<your-game>.nsp",
+      "out_dir": "<your-game-library>\\games\\<your-game-name>",
+      "executable": "<your-game-library>\\games\\<your-game-name>\\<your-game-name>.exe",
+      "functions": 0,
+      "reachable": 0,
+      "total": 0,
+      "builds": 0,
+      "last_built_unix": 0,
+      "fast_regs": false,
+      "seeded": false,
+      "build_secs": 0,
+      "linker": "link.exe",
+      "seeded_functions": 0
+    }
+  ]
+}

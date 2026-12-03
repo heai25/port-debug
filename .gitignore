@@ -1,4 +1,4 @@
-# ---------------------------------------------------------------------------
+﻿# ---------------------------------------------------------------------------
 # Game content: NEVER belongs in this repository.
 # Metroid Prime Remastered (or any other game) is copyrighted and cannot be
 # distributed here. This covers the decrypted ExeFS image, ROMFS, NSOs, saves,
@@ -36,7 +36,6 @@ debug_dumps/
 # The GUI's local game library: it records where your own decrypted dump lives
 # (the "source" .nsp path) and the build stats derived from it. Per-machine
 # state that names copyrighted content, so it stays local.
-library.json
 
 *.h264
 *.annexb.h264
@@ -54,7 +53,7 @@ frames/
 *.log
 
 # ---------------------------------------------------------------------------
-# Build output and binaries — rebuildable, not source.
+# Build output and binaries â€” rebuildable, not source.
 # The two .exe files at the top level are your own debug tool; they are tracked
 # via Git LFS (see .gitattributes) rather than rebuilt by strangers.
 # ---------------------------------------------------------------------------
