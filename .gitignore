@@ -78,4 +78,6 @@ side-session-notes/
 # Working copy of this folder kept for the GUI's own use; not tracked.
 switch-recomp-with-debug-tool/
 
-# A game dump folder copied next to this repo; never committed.
+# A game dump folder copied next to this repo; never committed. The folder is now
+# a directory junction to the runtime drive, so the relative path keeps working.
+metroid-prime/
