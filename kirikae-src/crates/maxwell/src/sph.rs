@@ -1,4 +1,6 @@
 pub const SIZE: usize = 0x50;
+/// The v4 (SM70+, Switch 2) shader program header is 0x80 bytes.
+pub const SIZE_V4: usize = 0x80;
 
 #[derive(Clone, Debug)]
 pub struct Header {
@@ -35,6 +37,11 @@ impl Header {
 
     pub fn shader_type(&self) -> u32 {
         self.bits(10, 4)
+    }
+
+    /// Header version: 3 (Switch, Maxwell code) or 4 (Switch 2, SM70+ code).
+    pub fn version(&self) -> u32 {
+        self.bits(5, 5)
     }
 
     pub fn kills_pixels(&self) -> bool {

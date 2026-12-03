@@ -363,6 +363,15 @@ impl Renderer {
         let shader = kirikae_maxwell::translate(&code, &opts, &env).map_err(|e| format!("shader at {va:#x}: {e:?}"))?;
         self.stats.shader_time += start.elapsed();
         crate::usage::shader(va, &shader.mnemonics, &shader.unsupported);
+        if !shader.unsupported.is_empty() && crate::debug_tools::on() && crate::env_var!("KIRIKAE_DUMP_SHADERS").is_some() {
+            // The guest words of a shader the translator cannot finish. These are the corpus for a
+            // translator fix: the SPIR-V dump only shows what was produced, not what was asked for.
+            let dir = crate::debug_tools::path("shaders", &format!("{va:010x}_{stage:?}.code.bin"));
+            if let Some(parent) = dir.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&dir, &code);
+        }
         if crate::gpu::trace() {
             eprintln!(
                 "gpu: shader {va:#x} ({stage:?}): {} words of SPIR-V, cbufs {:#x}, {} textures, inputs {:#x}, outputs {:#x}, missing {:?}",

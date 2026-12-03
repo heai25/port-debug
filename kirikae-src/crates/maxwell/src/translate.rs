@@ -70,6 +70,10 @@ pub struct Options {
     /// denormals; the recompiled SPIR-V runs under host IEEE rules, so LOG2/EXP2/reciprocal of a
     /// denormal input can produce values the game never saw. This gate reproduces that behaviour.
     pub sanitize_mufu: bool,
+    /// Set for a program whose code is SM70+ (Volta/Turing/Ampere, the Switch 2 GPU): the words are
+    /// transcoded to Maxwell before the translator runs. Programs that carry a v4 shader header are
+    /// transcoded without this flag being set.
+    pub sm70: bool,
 }
 
 impl Options {
@@ -93,6 +97,7 @@ impl Options {
             alpha_test: false,
             exact_texel_rounding: false,
             sanitize_mufu: false,
+            sm70: false,
         }
     }
 }
@@ -201,6 +206,14 @@ struct Translator<'a> {
     glsl: Word,
     t: Types,
     consts: HashMap<(Word, u32), Word>,
+    /// Array types the builder has already given an ArrayStride. The builder caches array types,
+    /// so the same type id comes back for every constant-buffer slot; decorating it once per slot
+    /// is what makes spirv-val refuse the module ("decorated with ArrayStride multiple times").
+    arr_strides: std::collections::BTreeSet<Word>,
+    /// Struct types the builder has already marked `Block`, for the same reason.
+    blocks: std::collections::BTreeSet<Word>,
+    /// Struct types whose member 0 has already been given an `Offset`, for the same reason.
+    offsets: std::collections::BTreeSet<Word>,
     cc: [Word; 4],
     subgroups: bool,
     quad_ops: bool,
@@ -237,10 +250,19 @@ struct Translator<'a> {
 }
 
 pub fn translate(code_with_header: &[u8], opts: &Options, env: &dyn Env) -> Result<Shader, Error> {
-    let header = Header::parse(code_with_header).ok_or(Error::NoHeader)?;
+    // SM70+ programs (Switch 2) carry words the Maxwell translator cannot read; the transcoder
+    // rewrites them as Maxwell words, and its own gaps are reported next to the translator's.
+    let (code_with_header, sm70_gaps) = if opts.sm70 {
+        let out = crate::sm70x::transcode(code_with_header, sph::SIZE_V4, &|slot, offset| env.cbuf(slot, offset));
+        (out.code, out.unsupported)
+    } else {
+        (code_with_header.to_vec(), Vec::new())
+    };
+    let header = Header::parse(&code_with_header).ok_or(Error::NoHeader)?;
     let code = &code_with_header[sph::SIZE..];
     let program = cfg::scan_with(code, &|slot, offset| env.cbuf(slot, offset));
     let mut t = Translator::new(opts, header);
+    t.unsupported.extend(sm70_gaps);
     t.insns = program.insns.clone();
     t.brx = program.brx.clone();
     t.program(&program)?;
@@ -305,6 +327,9 @@ impl<'a> Translator<'a> {
             glsl,
             t,
             consts: HashMap::new(),
+            arr_strides: std::collections::BTreeSet::new(),
+            blocks: std::collections::BTreeSet::new(),
+            offsets: std::collections::BTreeSet::new(),
             cc: [0; 4],
             subgroups: false,
             quad_ops: false,
@@ -491,10 +516,16 @@ impl<'a> Translator<'a> {
         }
         let len = self.u(CBUF_VEC4S);
         let arr = self.b.type_array(self.t.v4u, len);
-        self.b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(16)]);
+        if self.arr_strides.insert(arr) {
+            self.b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(16)]);
+        }
         let st = self.b.type_struct([arr]);
-        self.b.decorate(st, Decoration::Block, []);
-        self.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        if self.blocks.insert(st) {
+            self.b.decorate(st, Decoration::Block, []);
+        }
+        if self.offsets.insert(st) {
+            self.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        }
         let ptr = self.b.type_pointer(None, StorageClass::Uniform, st);
         let var = self.global(ptr, StorageClass::Uniform);
         self.b.decorate(var, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
@@ -1601,6 +1632,7 @@ impl<'a> Translator<'a> {
             "tex" => self.tex(i),
             "tld4" => self.tld4(i),
             "tld4s" => self.tld4s(i),
+            "pixld" => self.pixld(i),
             "hadd2" | "hmul2" | "hfma2" => self.half(i),
             "hsetp2" => self.hsetp2(i),
             name => {
@@ -2768,10 +2800,16 @@ impl<'a> Translator<'a> {
             return v;
         }
         let arr = self.b.type_runtime_array(self.t.u32);
-        self.b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+        if self.arr_strides.insert(arr) {
+            self.b.decorate(arr, Decoration::ArrayStride, [Operand::LiteralBit32(4)]);
+        }
         let st = self.b.type_struct([arr]);
-        self.b.decorate(st, Decoration::Block, []);
-        self.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        if self.blocks.insert(st) {
+            self.b.decorate(st, Decoration::Block, []);
+        }
+        if self.offsets.insert(st) {
+            self.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
+        }
         let ptr = self.b.type_pointer(None, StorageClass::StorageBuffer, st);
         let var = self.global(ptr, StorageClass::StorageBuffer);
         self.b.decorate(var, Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
@@ -3249,6 +3287,29 @@ impl<'a> Translator<'a> {
         self.b.decorate(var, Decoration::NonReadable, []);
         self.images.push((ImageUse { slot, handle, dim, array, binding }, var));
         (var, image_ty)
+    }
+
+    /// PIXLD reads per-fragment state the fixed-function pipeline does not expose: the pixel's
+    /// coverage mask, its sample index, a byte offset in the pixel, or the destination colour.
+    /// The sub-op is bits 31..33: 0 = MyIndex, 1 = coverage, 2 = offset, 3 = destination colour,
+    /// and the top bit of the field is a flag the words we have seen carry. Metroid Prime
+    /// Remastered's UI fragment shaders all ask for the same thing, `0xEFE8E0028007FF00` (sub-op 5,
+    /// `Rd = R0`, `Ra = RZ`, `Rb = PT`): coverage. The targets the game renders to are
+    /// single-sampled, so coverage is 1.0 and the sample index is 0, which is what its own
+    /// edge-blending maths needs. A destination-colour read is not a constant, so it is reported as
+    /// a gap and yields transparent black.
+    fn pixld(&mut self, i: &Insn) -> R {
+        let kind = i.bits(31, 3);
+        if kind & 1 == 1 {
+            let v = self.f(if kind == 3 { 0.0 } else { 1.0 });
+            if kind == 3 {
+                self.unsupported.push("pixld (destination read)");
+            }
+            self.setf(i.rd(), v)
+        } else {
+            let v = self.u(0);
+            self.set(i.rd(), v)
+        }
     }
 
     fn sust(&mut self, pc: u32, i: &Insn) -> R {

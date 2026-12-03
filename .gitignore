@@ -78,3 +78,6 @@ side-session-notes/
 
 # Working copy of this folder kept for the GUI's own use; not tracked.
 switch-recomp-with-debug-tool/
+
+# Game dump folder (never committed): Metroid Prime Remastered content.
+metroid-prime/

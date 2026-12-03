@@ -1,6 +1,8 @@
 pub mod cfg;
 pub mod decode;
 pub mod opcodes;
+pub mod sm70;
+pub mod sm70x;
 pub mod sph;
 pub mod translate;
 

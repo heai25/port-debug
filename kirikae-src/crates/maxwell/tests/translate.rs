@@ -347,3 +347,67 @@ fn a_128_bit_constant_load_fills_four_registers() {
     assert_eq!(stores(5), stores(4) + 1);
     assert_eq!(stores(6), stores(4) + 3);
 }
+
+/// The word Metroid Prime Remastered's UI fragment shaders use: PIXLD with Rd = R0, Ra = RZ,
+/// Rb = PT and coverage (bits 31..33 = 1). While PIXLD was missing, every 3D draw that used
+/// one of these shaders was skipped, so the game drew nothing but its clears.
+const PIXLD_COVERAGE: u64 = 0xEFE8_E002_8007_FF00;
+
+#[test]
+fn pixld_coverage_reads_one() {
+    let code = program(fragment_header(1), &[PIXLD_COVERAGE, mov32i(1, 0.25f32.to_bits()), ffma(2, 0, 1, 0), ipa(3, 0x80, 0xff), EXIT]);
+    let shader = translate(&code, &options(Stage::Fragment), &kirikae_maxwell::NoEnv).unwrap();
+    assert!(shader.unsupported.is_empty(), "{:?}", shader.unsupported);
+    assert!(shader.spirv.contains(&1.0f32.to_bits()), "coverage is not 1.0\n{}", disassemble(&shader.spirv));
+    validate(&shader.spirv);
+}
+
+#[test]
+fn array_stride_is_decorated_once() {
+    // Two constant-buffer slots share the builder's cached array type. Decorating it once per slot
+    // made spirv-val refuse the module ("ID decorated with ArrayStride multiple times"), which is
+    // what vkCreateShaderModule reported for every shader with more than one cbuf.
+    let code = program(fragment_header(1), &[ldc(0, 0, 0), ldc(1, 1, 0), fadd(2, 0, 1), ipa(3, 0x80, 0xff), EXIT]);
+    let shader = translate(&code, &options(Stage::Fragment), &kirikae_maxwell::NoEnv).unwrap();
+    assert!(shader.unsupported.is_empty(), "{:?}", shader.unsupported);
+    let mut loader = rspirv::dr::Loader::new();
+    rspirv::binary::parse_words(&shader.spirv, &mut loader).unwrap();
+    let strides = loader.module().annotations.iter()
+        .filter(|i| i.class.opcode == rspirv::spirv::Op::Decorate && i.operands.get(1) == Some(&rspirv::dr::Operand::Decoration(rspirv::spirv::Decoration::ArrayStride)))
+        .count();
+    assert_eq!(strides, 1, "ArrayStride decorations\n{}", disassemble(&shader.spirv));
+    validate(&shader.spirv);
+}
+
+
+#[test]
+fn block_is_decorated_once() {
+    // The constant-buffer struct type is cached by the builder, so the `Block` decoration was
+    // applied once per slot. spirv-val refused that ("ID decorated with Block multiple times") and
+    // vkCreateShaderModule failed for every shader touching more than one constant buffer.
+    let code = program(fragment_header(1), &[ldc(0, 0, 0), ldc(1, 1, 0), fadd(2, 0, 1), ipa(3, 0x80, 0xff), EXIT]);
+    let shader = translate(&code, &options(Stage::Fragment), &kirikae_maxwell::NoEnv).unwrap();
+    let mut loader = rspirv::dr::Loader::new();
+    rspirv::binary::parse_words(&shader.spirv, &mut loader).unwrap();
+    let blocks = loader.module().annotations.iter()
+        .filter(|i| i.class.opcode == rspirv::spirv::Op::Decorate && i.operands.get(1) == Some(&rspirv::dr::Operand::Decoration(rspirv::spirv::Decoration::Block)))
+        .count();
+    assert_eq!(blocks, 1, "Block decorations\n{}", disassemble(&shader.spirv));
+    validate(&shader.spirv);
+}
+
+#[test]
+fn member_offset_is_decorated_once() {
+    // Member `Offset` on the cached struct was applied once per descriptor slot, which spirv-val
+    // refused: "member 0 decorated with Offset multiple times".
+    let code = program(fragment_header(1), &[ldc(0, 0, 0), ldc(1, 1, 0), fadd(2, 0, 1), ipa(3, 0x80, 0xff), EXIT]);
+    let shader = translate(&code, &options(Stage::Fragment), &kirikae_maxwell::NoEnv).unwrap();
+    let mut loader = rspirv::dr::Loader::new();
+    rspirv::binary::parse_words(&shader.spirv, &mut loader).unwrap();
+    let offs = loader.module().annotations.iter()
+        .filter(|i| i.class.opcode == rspirv::spirv::Op::MemberDecorate && i.operands.get(2) == Some(&rspirv::dr::Operand::Decoration(rspirv::spirv::Decoration::Offset)))
+        .count();
+    assert_eq!(offs, 1, "MemberDecorate Offset\n{}", disassemble(&shader.spirv));
+    validate(&shader.spirv);
+}
+
