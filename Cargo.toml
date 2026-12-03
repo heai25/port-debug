@@ -1,0 +1,45 @@
+[package]
+name = "switchrecomp"
+version = "0.1.0"
+edition = "2024"
+description = "Switch dump front end built on Kirikae: inspect, extract, recompile and refine games into native PC executables, with the debug tooling"
+license = "MIT OR Apache-2.0"
+
+# This folder is the whole project: the tool + app here, the recompiler as the
+# kirikae-src submodule. The path dependencies below are the linker between them,
+# so a clone with --recurse-submodules builds offline once the crates are fetched.
+[workspace]
+# kirikae-src is its own workspace. Excluding it keeps its crates in that workspace,
+# so their `version.workspace = true` lines resolve against kirikae-src/Cargo.toml.
+exclude = ["kirikae-src"]
+
+[dependencies]
+kirikae-loader = { path = "kirikae-src/crates/loader" }
+kirikae-recomp = { path = "kirikae-src/crates/recomp" }
+kirikae-a64 = { path = "kirikae-src/crates/a64" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# the desktop app (switchrecomp-app): window, drag-and-drop, file pickers
+eframe = "0.31"
+rfd = "0.15"
+# decodes the app's background picture (assets/background.png, embedded in the exe)
+image = { version = "0.25", default-features = false, features = ["png"] }
+# NSZ / XCZ (zstd-compressed NCAs), pure Rust
+ruzstd = "0.9"
+
+# synthetic homebrew executables for the tests (no game files needed)
+[dev-dependencies]
+kirikae-testkit = { path = "kirikae-src/crates/testkit" }
+
+# switchrecomp.exe: the command line, and the engine the app runs
+[[bin]]
+name = "switchrecomp"
+path = "src/main.rs"
+
+# switchrecomp-app.exe, installed as "Singularity Tool.exe": the desktop app over switchrecomp.exe
+[[bin]]
+name = "switchrecomp-app"
+path = "src/app.rs"
+
+[profile.release]
+opt-level = 3

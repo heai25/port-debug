@@ -550,62 +550,6 @@ fn boundary_seeds(cov: &mut Covered, space: &CodeSpace, entries: &std::collectio
     found
 }
 
-/// What happens to each instruction of the code Kirikae compiles: native, through a runtime helper (SIMD or LSE
-/// atomics), or missing (no backend implements it). Counted per distinct instruction word and module.
-#[derive(Default)]
-pub struct Census {
-    pub native: u64,
-    pub helper: u64,
-    pub missing: u64,
-    /// (kind "helper" | "missing", word) -> (count, module name, first address)
-    pub words: std::collections::HashMap<(&'static str, u32), (u64, String, u64)>,
-    /// (module name, native, helper, missing)
-    pub modules: Vec<(String, u64, u64, u64)>,
-}
-
-pub fn census(exe: &Executable, entries: &[u64]) -> Census {
-    let space = CodeSpace::new(exe.modules.iter().map(|m| &m.image).collect());
-    let set: std::collections::BTreeSet<u64> = entries.iter().copied().collect();
-    let cov = cover(exe, &space, &set);
-    let mut c = Census::default();
-    for i in 0..cov.images.len() {
-        let m = cov.images[i];
-        let name = exe.modules.iter().find(|x| x.image.base == m.base).map_or_else(|| format!("{:#x}", m.base), |x| x.name.clone());
-        let (mut n, mut h, mut x) = (0u64, 0u64, 0u64);
-        let words = ((m.text.end - m.text.start) / 4) as usize;
-        for k in 0..words {
-            if !cov.get(i, k) {
-                continue;
-            }
-            let addr = m.text.start + 4 * k as u64;
-            let Some(w) = m.word(addr) else { continue };
-            let insn = lift(addr, w);
-            let kind = if insn.stmts.iter().any(|s| matches!(s, kirikae_a64::Stmt::Undefined(_))) {
-                x += 1;
-                "missing"
-            } else if insn.stmts.iter().any(|s| match s {
-                kirikae_a64::Stmt::Simd(_) => true,
-                // LSE atomics the Cranelift backend lowers to host atomics are native code
-                kirikae_a64::Stmt::Atomic(w) => !kirikae_a64::lift::is_lse_native(*w),
-                _ => false,
-            }) {
-                h += 1;
-                "helper"
-            } else {
-                n += 1;
-                continue;
-            };
-            let e = c.words.entry((kind, w)).or_insert_with(|| (0, name.clone(), addr));
-            e.0 += 1;
-        }
-        c.native += n;
-        c.helper += h;
-        c.missing += x;
-        c.modules.push((name, n, h, x));
-    }
-    c
-}
-
 /// Writes a Kirikae profile holding the play-profile addresses and the extra seeds
 pub fn write_profile(path: &Path, profile: &[u64], extra: &[u64]) -> Result<(), String> {
     let mut all: Vec<u64> = profile.iter().chain(extra).copied().collect();

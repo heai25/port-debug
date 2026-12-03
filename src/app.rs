@@ -88,6 +88,123 @@ struct Settings {
     /// auto, lld or msvc
     #[serde(default = "auto")]
     linker: String,
+    /// debug switches for Play
+    #[serde(default)]
+    debug: Debug,
+}
+
+/// Debug switches for the game run: each on = the matching KIRIKAE_* variable, passed to the game.
+#[derive(Serialize, Deserialize)]
+struct Debug {
+    /// the folder for crash reports, shader, texture and video dumps (KIRIKAE_DEBUG_DIR)
+    #[serde(default = "dump_dir")]
+    dir: String,
+    /// breadcrumb ring buffer, crash_report.txt with registers at the fault (KIRIKAE_CRASH_REPORT)
+    #[serde(default)]
+    crash: bool,
+    /// write every shader's SPIR-V to shaders/ (KIRIKAE_DUMP_SHADERS)
+    #[serde(default)]
+    shaders: bool,
+    /// clamp MUFU denormal/NaN outputs to zero (KIRIKAE_SHADER_SANITIZE)
+    #[serde(default)]
+    sanitize: bool,
+    /// texture_trace.log with size, pool flags and mip counts (KIRIKAE_DUMP_TEXTURES)
+    #[serde(default)]
+    textures: bool,
+    /// VK_DEBUG_UTILS_OBJECT_NAME: guest addresses in RenderDoc's object names (KIRIKAE_VK_NAMES)
+    #[serde(default)]
+    names: bool,
+    /// nal_trace.log: NAL order and lengths, decode outcomes (KIRIKAE_DUMP_H264)
+    #[serde(default)]
+    h264: bool,
+    /// every NVN command call in the breadcrumbs (KIRIKAE_TRACE_NVN)
+    #[serde(default)]
+    nvn: bool,
+    /// turn on the Vulkan validation layers (KIRIKAE_VK_VALIDATION)
+    #[serde(default)]
+    validation: bool,
+    /// SPIR-V disassembly at shader compile (KIRIKAE_SPIRV_DUMP)
+    #[serde(default)]
+    spirv: bool,
+    /// append decoded video bitstreams to a folder (KIRIKAE_VIDEO_DUMP)
+    #[serde(default)]
+    video: bool,
+    /// GPU command trace (KIRIKAE_TRACE_GPU)
+    #[serde(default)]
+    trace_gpu: bool,
+    /// HLE service call trace (KIRIKAE_TRACE_SVC)
+    #[serde(default)]
+    trace_svc: bool,
+    /// refuse unimplemented IPC instead of stubbing it (KIRIKAE_STRICT_IPC)
+    #[serde(default)]
+    strict_ipc: bool,
+    /// read guest memory at the faulting address in the crash report (KIRIKAE_FAULT_PEEK)
+    #[serde(default)]
+    fault_peek: bool,
+    /// replace every texture with white, for missing-texture tests (KIRIKAE_WHITE_TEXTURES)
+    #[serde(default)]
+    white: bool,
+    /// never cull, to see what the cull rule hides (KIRIKAE_NO_CULL)
+    #[serde(default)]
+    no_cull: bool,
+    /// draw clipped/partial commands too (KIRIKAE_DRAW_PARTIAL)
+    #[serde(default)]
+    partial: bool,
+    /// trace read-only register reads (KIRIKAE_TRACE_RO)
+    #[serde(default)]
+    trace_ro: bool,
+    /// trace buffer starvation stalls (KIRIKAE_TRACE_STARVE)
+    #[serde(default)]
+    trace_starve: bool,
+}
+
+fn dump_dir() -> String {
+    "debug_dumps".into()
+}
+
+impl Default for Debug {
+    fn default() -> Debug {
+        Debug { dir: dump_dir(), crash: true, shaders: false, sanitize: false, textures: false, names: true, h264: false, nvn: false, validation: false, spirv: false, video: false, trace_gpu: false, trace_svc: false, strict_ipc: false, fault_peek: true, white: false, no_cull: false, partial: false, trace_ro: false, trace_starve: false }
+    }
+}
+
+impl Debug {
+    /// The environment the game needs: every checked switch as KIRIKAE_*=1, the folder as KIRIKAE_DEBUG_DIR.
+    fn envs(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let dir = self.dir.trim();
+        if dir.is_empty() {
+            return out;
+        }
+        out.push(("KIRIKAE_DEBUG_DIR".to_string(), dir.to_string()));
+        let mut add = |name: &str, on: bool| {
+            if on {
+                out.push((name.to_string(), "1".to_string()));
+            }
+        };
+        add("KIRIKAE_CRASH_REPORT", self.crash);
+        add("KIRIKAE_DUMP_SHADERS", self.shaders);
+        add("KIRIKAE_SHADER_SANITIZE", self.sanitize);
+        add("KIRIKAE_DUMP_TEXTURES", self.textures);
+        add("KIRIKAE_VK_NAMES", self.names);
+        add("KIRIKAE_DUMP_H264", self.h264);
+        add("KIRIKAE_TRACE_NVN", self.nvn);
+        add("KIRIKAE_VK_VALIDATION", self.validation);
+        add("KIRIKAE_SPIRV_DUMP", self.spirv);
+        add("KIRIKAE_TRACE_GPU", self.trace_gpu);
+        add("KIRIKAE_TRACE_SVC", self.trace_svc);
+        add("KIRIKAE_STRICT_IPC", self.strict_ipc);
+        add("KIRIKAE_FAULT_PEEK", self.fault_peek);
+        add("KIRIKAE_WHITE_TEXTURES", self.white);
+        add("KIRIKAE_NO_CULL", self.no_cull);
+        add("KIRIKAE_DRAW_PARTIAL", self.partial);
+        add("KIRIKAE_TRACE_RO", self.trace_ro);
+        add("KIRIKAE_TRACE_STARVE", self.trace_starve);
+        if self.video {
+            out.push(("KIRIKAE_VIDEO_DUMP".to_string(), format!("{dir}/video")));
+        }
+        out
+    }
 }
 
 fn auto() -> String {
@@ -96,7 +213,7 @@ fn auto() -> String {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { dumps_dir: None, sudachi_off: false, vsync: true, stats: false, handheld: false, seed: true, fast_regs: false, linker: auto() }
+        Settings { dumps_dir: None, sudachi_off: false, vsync: true, stats: false, handheld: false, seed: true, fast_regs: false, linker: auto(), debug: Debug::default() }
     }
 }
 
@@ -166,6 +283,7 @@ impl Settings {
 enum Tab {
     Library,
     Dumps,
+    Debug,
 }
 
 enum Msg {
@@ -404,6 +522,9 @@ impl App {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("PROMPT", "$P$G"); // tells switchrecomp it is not double-clicked: never wait for Enter
+        for (name, value) in self.settings.debug.envs() {
+            cmd.env(name, value);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -643,6 +764,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Library, RichText::new(format!("Library ({})", self.lib.games.len())).strong());
             ui.selectable_value(&mut self.tab, Tab::Dumps, RichText::new(format!("Dumps ({})", self.dumps.len())).strong());
+            ui.selectable_value(&mut self.tab, Tab::Debug, RichText::new("Debug").strong());
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -652,7 +774,75 @@ impl App {
         match self.tab {
             Tab::Library => self.library(ui),
             Tab::Dumps => self.dump_list(ui, ctx),
+            Tab::Debug => {}
         }
+    }
+
+    fn debug_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let idle = self.job.is_none();
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("Debug switches").strong());
+            ui.label(RichText::new("each box sets a KIRIKAE_* variable for the game that Play starts").weak());
+        });
+        let chosen = ui.horizontal(|ui| {
+            ui.label("Dump folder");
+            ui.add(egui::TextEdit::singleline(&mut self.settings.debug.dir).desired_width(240.0));
+            let choose = ui.add_enabled(idle, egui::Button::new("Choose...")).on_hover_text("Folder for crash_report.txt, shaders, textures and video dumps").clicked();
+            ui.label(RichText::new("(relative to the game's folder, or full path)").weak());
+            choose
+        });
+        if chosen.inner && let Some(p) = rfd::FileDialog::new().set_title("Debug dump folder").pick_folder() {
+            self.settings.debug.dir = p.display().to_string();
+        }
+        ui.add_space(6.0);
+        let d = &mut self.settings.debug;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                changed |= ui.checkbox(&mut d.crash, "Crash breadcrumbs + crash_report.txt").on_hover_text("64 last events (NVN calls, services, frames, shaders, textures, NALs) plus x0-x30 at the fault. Writes crash_report.txt once.").changed();
+                changed |= ui.checkbox(&mut d.fault_peek, "Peek guest memory at the fault").on_hover_text("The crash report reads the bytes around the faulting address.").changed();
+                changed |= ui.checkbox(&mut d.nvn, "NVN command breadcrumbs").on_hover_text("Record every NVN command call in the trail (the game's own command names).").changed();
+                changed |= ui.checkbox(&mut d.shaders, "Dump every shader (SPIR-V + disasm)").on_hover_text("shaders/<addr>_<stage>.spv + .txt, with spirv-dis when the Vulkan SDK is installed.").changed();
+                changed |= ui.checkbox(&mut d.spirv, "SPIR-V disasm at compile").on_hover_text("Existing switch KIRIKAE_SPIRV_DUMP: disassembly of every compiled shader, in the log.").changed();
+                changed |= ui.checkbox(&mut d.sanitize, "Sanitize MUFU: clamp NaN / denormal to zero").on_hover_text("Fixes NaN / colour-noise passes from MUFU instructions in translated shaders.").changed();
+                changed |= ui.checkbox(&mut d.textures, "Texture trace log").on_hover_text("textures/texture_trace.log: every image created with guest address, format, size, mip and layer counts.").changed();
+                changed |= ui.checkbox(&mut d.names, "RenderDoc object names").on_hover_text("VK_DEBUG_UTILS_OBJECT_NAME: texture/view titles in RenderDoc carry the guest address (VK_EXT_debug_utils).").changed();
+            });
+            ui.vertical(|ui| {
+                changed |= ui.checkbox(&mut d.h264, "H.264 NAL trace + stream dump").on_hover_text("video/nal_trace.log: NAL 7 (SPS), 8 (PPS), 5 (IDR) order and lengths per picture, then the decode result; video/nvdec-<ch>.annexb.h264 is the playable stream.").changed();
+                changed |= ui.checkbox(&mut d.video, "Append video bitstreams").on_hover_text("Existing switch KIRIKAE_VIDEO_DUMP: append raw picture buffers to <folder>/video/nvdec-<ch>.h264.").changed();
+                changed |= ui.checkbox(&mut d.validation, "Vulkan validation layers").on_hover_text("Existing switch KIRIKAE_VK_VALIDATION: validation messages in the log.").changed();
+                changed |= ui.checkbox(&mut d.trace_gpu, "GPU command trace").on_hover_text("Existing switch KIRIKAE_TRACE_GPU: every Maxwell/GPU command in the log.").changed();
+                changed |= ui.checkbox(&mut d.trace_svc, "Service call trace").on_hover_text("Existing switch KIRIKAE_TRACE_SVC: HLE service calls in the log.").changed();
+                changed |= ui.checkbox(&mut d.strict_ipc, "Strict IPC").on_hover_text("Existing switch KIRIKAE_STRICT_IPC: unimplemented IPC services fail instead of being stubbed.").changed();
+                changed |= ui.checkbox(&mut d.white, "White textures").on_hover_text("Existing switch KIRIKAE_WHITE_TEXTURES: every texture becomes solid white.").changed();
+                changed |= ui.checkbox(&mut d.no_cull, "No culling").on_hover_text("Existing switch KIRIKAE_NO_CULL: never cull triangles.").changed();
+                changed |= ui.checkbox(&mut d.partial, "Draw partial commands").on_hover_text("Existing switch KIRIKAE_DRAW_PARTIAL: draws that the cull rule rejects are drawn anyway.").changed();
+                changed |= ui.checkbox(&mut d.trace_ro, "Read-only register trace").on_hover_text("Existing switch KIRIKAE_TRACE_RO: log GPU register reads.").changed();
+                changed |= ui.checkbox(&mut d.trace_starve, "Buffer starvation trace").on_hover_text("Existing switch KIRIKAE_TRACE_STARVE: log when the GPU waits for buffers.").changed();
+            });
+        });
+        ui.add_space(6.0);
+        let on = self.settings.debug.envs().len();
+        let mut open = false;
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            ui.label(format!("{} switches active; Play sets them for the game process", on.saturating_sub(1)));
+            open |= ui.button("Open dump folder").clicked();
+            reset |= ui.button("Reset").clicked();
+        });
+        if open {
+            let p = std::path::absolute(&self.settings.debug.dir).unwrap_or_else(|_| PathBuf::from(&self.settings.debug.dir));
+            let _ = Command::new("explorer").arg(p).spawn();
+        }
+        if reset {
+            self.settings.debug = Debug::default();
+            self.settings.save();
+        }
+        if changed {
+            self.settings.save();
+        }
+        let _ = ctx;
     }
 
     fn dump_rows(&self, ui: &mut egui::Ui, sudachi: bool, pick: &mut Option<PathBuf>) {
@@ -1088,7 +1278,6 @@ impl eframe::App for App {
             self.set_dump(p);
         }
         let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        // before the panels: they paint into the same background layer, so anything drawn after covers them
         let backdrop = self.backdrop(ctx);
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
@@ -1108,11 +1297,10 @@ impl eframe::App for App {
             egui::Frame::central_panel(&ctx.style())
         };
         egui::CentralPanel::default().frame(central).show(ctx, |ui| {
-            // remembered for the next frame's backdrop, which centres the nebula on this area
-            let r = ui.max_rect();
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("central_rect"), r));
             ui.add_space(6.0);
-            if let Some(d) = self.dump.clone() {
+            if self.tab == Tab::Debug {
+                self.debug_view(ui, ctx);
+            } else if let Some(d) = self.dump.clone() {
                 self.dump_view(ui, ctx, d);
             } else if let Some(g) = self.game().cloned() {
                 self.game_view(ui, ctx, g);
@@ -1162,32 +1350,21 @@ impl App {
         }
         let Some(tex) = &self.bg else { return false };
 
-        // fill the whole window (the glass panels show it too), with the picture's centre - the nebula - in the
-        // middle of the open area between the panels (where the central panel was last frame).
+        // cover the window, keeping the picture's shape and its centre (the nebula) in the middle
         let screen = ctx.screen_rect();
-        let focus = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("central_rect"))).unwrap_or(screen).center();
         let [tw, th] = tex.size().map(|v| v as f32);
-        let half_w = (focus.x - screen.left()).max(screen.right() - focus.x);
-        let half_h = (focus.y - screen.top()).max(screen.bottom() - focus.y);
-        let scale = (2.0 * half_w / tw.max(1.0)).max(2.0 * half_h / th.max(1.0));
-        let rect = egui::Rect::from_center_size(focus, egui::vec2(tw * scale, th * scale));
+        let (sa, ta) = (screen.width() / screen.height().max(1.0), tw / th.max(1.0));
+        let uv = if sa > ta {
+            let h = ta / sa; // window is wider: crop top and bottom
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.5 - h / 2.0), egui::pos2(1.0, 0.5 + h / 2.0))
+        } else {
+            let w = sa / ta; // window is taller: crop the sides
+            egui::Rect::from_min_max(egui::pos2(0.5 - w / 2.0, 0.0), egui::pos2(0.5 + w / 2.0, 1.0))
+        };
         let painter = ctx.layer_painter(egui::LayerId::background());
-        let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        painter.image(tex.id(), rect, full, Color32::WHITE);
+        painter.image(tex.id(), screen, uv, Color32::WHITE);
         // a light veil so text stays readable over the bright core
-        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(55));
-        // soft vignette: clear around the nebula, darker towards the window's edges and corners
-        let mut mesh = egui::Mesh::default();
-        let dark = Color32::from_black_alpha(150);
-        mesh.colored_vertex(focus, Color32::TRANSPARENT);
-        for p in [screen.left_top(), screen.center_top(), screen.right_top(), screen.right_center(),
-                  screen.right_bottom(), screen.center_bottom(), screen.left_bottom(), screen.left_center()] {
-            mesh.colored_vertex(p, dark);
-        }
-        for i in 0..8u32 {
-            mesh.add_triangle(0, 1 + i, 1 + (i + 1) % 8);
-        }
-        painter.add(egui::Shape::mesh(mesh));
+        painter.rect_filled(screen, 0.0, Color32::from_black_alpha(70));
         true
     }
 }

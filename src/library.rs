@@ -1,5 +1,4 @@
 //! The list of games switchrecomp has built, kept in `library.json` next to the tool.
-
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -47,8 +46,13 @@ pub struct Library {
 }
 
 /// The folder new builds go in: library.json's `games_dir`, else `<home>/games`
+#[allow(dead_code)]
 pub fn games_dir() -> PathBuf {
-    Library::load().games_dir.unwrap_or_else(|| home().join("games"))
+    let dir = std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("games");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 /// Where switchrecomp keeps library.json and games/: SWITCHRECOMP_HOME, else the folder of the exe

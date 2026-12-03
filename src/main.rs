@@ -10,7 +10,6 @@ mod input;
 mod library;
 mod linker;
 mod seeds;
-mod shaders;
 mod sudachi;
 mod toolchain;
 
@@ -106,8 +105,6 @@ fn main() -> ExitCode {
                 Ok(())
             })
         }
-        Some("missing") => cmd_missing(&args[1..]),
-        Some("shaders") => parse(&args[1..]).and_then(|a| shaders::run(Path::new(a.arg(0, "dump")?), Path::new(a.arg(1, "out dir")?), a.flag("--all-files"))),
         Some("seedcheck") => {
             // accuracy of code detection against the unwind tables (SWITCHRECOMP_SEEDS_LEGACY=1: the old rules)
             parse(&args[1..]).and_then(|a| {
@@ -276,153 +273,6 @@ fn decoder_coverage(image: &kirikae_loader::Image) -> Coverage {
     c
 }
 
-/// Whether the dump's program is 64-bit ARM, and how that was decided. main.npdm's META flags (byte 0xC) say it
-/// when the ExeFS has one: bit 0 = 64-bit instructions, bits 1-3 = address space (0: 32-bit, 1: 36-bit,
-/// 2: 32-bit without the reserved region, 3: 39-bit). Without an NPDM (a lone NSO/NRO), whichever decoder, A64 or
-/// A32, makes sense of more of main's code. Kirikae's recompiler is 64-bit only: a 32-bit program (Mario Kart 8
-/// Deluxe v1.0) builds into an exe with no reachable code, so builds refuse it.
-pub(crate) fn program_arch(loaded: &input::Loaded) -> (bool, String) {
-    if let kirikae_loader::package::Source::ExeFs(files, _, _) = &loaded.source {
-        if let Some((_, b)) = files.iter().find(|(n, _)| n == "main.npdm") {
-            if b.len() > 0xc && &b[..4] == b"META" {
-                let f = b[0xc];
-                let space = match (f >> 1) & 7 {
-                    0 => "32-bit address space",
-                    1 => "36-bit address space",
-                    2 => "32-bit address space, no reserved region",
-                    3 => "39-bit address space",
-                    _ => "unknown address space",
-                };
-                return (f & 1 != 0, format!("{}-bit ({space}; main.npdm flags {f:#04x})", if f & 1 != 0 { 64 } else { 32 }));
-            }
-        }
-    }
-    let Some(m) = loaded.exe.modules.iter().find(|m| m.name == "main").or(loaded.exe.modules.first()) else {
-        return (true, "64-bit (no code to check)".into());
-    };
-    let (is32, a64, a32, n) = module_votes(&m.image);
-    (!is32, format!("{}-bit (no main.npdm; {a64} of {n} words decode as A64, {a32} as A32)", if is32 { 32 } else { 64 }))
-}
-
-/// One module's own architecture from its code: whichever decoder, A64 or A32, makes sense of more of the first
-/// 200k words of .text (A32 must win clearly: A64 data words often decode as A32 too). Returns (is 32-bit, A64
-/// words, A32 words, words read). The one test every command uses (program_arch, arch_conflicts, `missing`), so
-/// they cannot disagree.
-pub(crate) fn module_votes(m: &kirikae_loader::Image) -> (bool, u64, u64, u64) {
-    let (mut a64, mut a32, mut n) = (0u64, 0u64, 0u64);
-    let mut addr = m.text.start;
-    while addr < m.text.end && n < 200_000 {
-        if let Some(w) = m.word(addr) {
-            n += 1;
-            if lift(addr, w).control() != Control::Undefined {
-                a64 += 1;
-            }
-            if kirikae_a64::a32::decode(addr as u32, w).is_ok() {
-                a32 += 1;
-            }
-        }
-        addr += 4;
-    }
-    (a32 > a64 + n / 10, a64, a32, n)
-}
-
-/// Modules whose code is not the program's architecture: an ExeFS put together from two versions (a 32-bit
-/// v1.0 module next to a 64-bit update's main.npdm, as MK8's v4 folder once was). Empty when they all agree.
-pub(crate) fn arch_conflicts(loaded: &input::Loaded, program_is64: bool) -> Vec<String> {
-    loaded
-        .exe
-        .modules
-        .iter()
-        .filter(|m| m.image.text.end - m.image.text.start >= 0x1000) // too little code to judge
-        .filter_map(|m| {
-            let (is32, a64, a32, n) = module_votes(&m.image);
-            (is32 == program_is64).then(|| format!("{} looks {}-bit ({a64} of {n} words decode as A64, {a32} as A32)", m.name, if is32 { 32 } else { 64 }))
-        })
-        .collect()
-}
-
-/// The error a build gives for a 32-bit program
-fn refuse_32bit(path: &Path, how: &str) -> String {
-    format!(
-        "{}: the program is {how}. Kirikae recompiles 64-bit (AArch64) code only; a 32-bit program would build into an exe with no reachable code.\n\nIf this is a base game whose update is 64-bit (Mario Kart 8 Deluxe v1.0 is 32-bit, its v4.0.1+ updates are 64-bit), decrypt it with the update: `switchrecomp decrypt <base.nsp> --update <update.nsp>`, then build that folder.",
-        path.display()
-    )
-}
-
-/// `switchrecomp missing <dump> <out.tsv>`: every instruction the game's code uses that no backend implements
-/// ("missing") or that runs through a runtime helper instead of native code ("helper"), per distinct
-/// instruction word, with counts and the module (main, sdk, subsdkN). 64-bit modules: the code Kirikae compiles
-/// (entry points, unwind tables, seeds). 32-bit modules: every word of .text through the A32 decoder, counting
-/// only encodings it does not model (unallocated words there are mostly literal pools, not code).
-fn cmd_missing(args: &[String]) -> Result<(), String> {
-    let a = parse(args)?;
-    let path = Path::new(a.arg(0, "dump")?);
-    let out = PathBuf::from(a.arg(1, "out.tsv")?);
-    let loaded = input::load(path)?;
-    let exe = &loaded.exe;
-    let title = input::title_name(exe).unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-    let mut tsv = String::from("game\tarch\tkind\tword\tcount\tmodule\tfirst_addr\tnote\n");
-    // 32-bit or 64-bit: the same per-module test builds use (module_votes)
-    let is_a32 = |m: &kirikae_loader::Image| module_votes(m).0;
-    let a32_mods: Vec<&kirikae_loader::package::Module> = exe.modules.iter().filter(|m| is_a32(&m.image)).collect();
-    let mut summary = Vec::new();
-    if a32_mods.len() < exe.modules.len() {
-        let an = seeds::analyse(exe, &[], true);
-        let c = seeds::census(exe, &an.entries_after);
-        let mut rows: Vec<_> = c.words.iter().collect();
-        rows.sort_by(|x, y| y.1.0.cmp(&x.1.0));
-        for ((kind, w), (count, module, first)) in rows {
-            tsv.push_str(&format!("{title}\tA64\t{kind}\t{w:08x}\t{count}\t{module}\t{first:#x}\t\n"));
-        }
-        for (name, n, h, x) in &c.modules {
-            summary.push(format!("A64 {name:<10} native {n:>10}  helper {h:>9}  missing {x:>6}"));
-        }
-        summary.push(format!(
-            "A64 total      native {:>10}  helper {:>9}  missing {:>6}  ({:.3}% native, {} distinct missing words, {} distinct helper words)",
-            c.native,
-            c.helper,
-            c.missing,
-            100.0 * c.native as f64 / (c.native + c.helper + c.missing).max(1) as f64,
-            c.words.keys().filter(|k| k.0 == "missing").count(),
-            c.words.keys().filter(|k| k.0 == "helper").count()
-        ));
-    }
-    for m in a32_mods {
-        let img = &m.image;
-        let mut words: std::collections::HashMap<u32, (u64, u64)> = std::collections::HashMap::new();
-        let (mut ok, mut unmodeled, mut other) = (0u64, 0u64, 0u64);
-        let mut addr = img.text.start;
-        while addr < img.text.end {
-            if let Some(w) = img.word(addr) {
-                match kirikae_a64::a32::decode(addr as u32, w) {
-                    Ok(_) => ok += 1,
-                    Err(kirikae_a64::a32::DecodeError::Unsupported) => {
-                        unmodeled += 1;
-                        let e = words.entry(w).or_insert((0, addr));
-                        e.0 += 1;
-                    }
-                    Err(_) => other += 1,
-                }
-            }
-            addr += 4;
-        }
-        let mut rows: Vec<_> = words.into_iter().collect();
-        rows.sort_by(|x, y| y.1.0.cmp(&x.1.0));
-        for (w, (count, first)) in rows {
-            let note = kirikae_a64::a32::describe_unsupported(w).replace(['\t', '\n'], " ");
-            tsv.push_str(&format!("{title}\tA32\tmissing\t{w:08x}\t{count}\t{}\t{first:#x}\t{note}\n", m.name));
-        }
-        summary.push(format!("A32 {:<10} decoded {ok:>10}  not modelled {unmodeled:>9}  unallocated/data {other:>8}", m.name));
-    }
-    std::fs::write(&out, tsv).map_err(|e| format!("{}: {e}", out.display()))?;
-    println!("missing: {title}");
-    for s in summary {
-        println!("  {s}");
-    }
-    println!("  -> {}", out.display());
-    Ok(())
-}
-
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     let a = parse(args)?;
     let path = Path::new(a.arg(0, "dump")?);
@@ -442,11 +292,6 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     }
     if let Some(id) = exe.title_id {
         println!("title id {id:016X}");
-    }
-    let (is64, how) = program_arch(&loaded);
-    println!("arch     {how}{}", if is64 { "" } else { "  <- not buildable: Kirikae recompiles 64-bit code only" });
-    for c in arch_conflicts(&loaded, is64) {
-        println!("arch     CONFLICT: {c}  <- modules from two versions; not buildable");
     }
     if let Some(n) = &exe.nacp {
         if !n.display_version.is_empty() {
@@ -525,7 +370,7 @@ fn cmd_extract(args: &[String]) -> Result<(), String> {
     }
     let mut count = 0usize;
     if let Some(romfs) = romfs {
-        let mut r = kirikae_loader::romfs::Reader::open(romfs).map_err(|e| e.to_string())?;
+        let mut r = kirikae_loader::romfs::Reader::open(&romfs).map_err(|e| e.to_string())?;
         let all = kirikae_loader::romfs::list(&mut r, usize::MAX).map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; 1 << 20];
         for (i, f) in all.iter().enumerate() {
@@ -615,64 +460,14 @@ fn retire_stale_profile(profile: &Path, identity: &str) {
     );
 }
 
-/// Play-profile addresses that no module covers (neither the dump's own nor a run-time module kept in the
-/// coverage folder) name no code this build can compile. Smash's fighter NROs shared one load range before the
-/// runtime pinned each NRO to a range of its own, so such an address may belong to any of several modules. They
-/// move to `<profile>.unmapped` (kept, in case a module is found for them later) so seeding and refine only see
-/// addresses of real code. Returns how many moved.
-fn prune_unmapped_profile(profile: &Path, out_dir: &Path, package: &str, own: &[&kirikae_loader::Image]) -> usize {
-    let Ok(text) = std::fs::read_to_string(profile) else { return 0 };
-    let aot = project::aot_modules(out_dir, package, own);
-    let covered = |a: u64| own.iter().any(|i| i.base <= a && a < i.end()) || aot.iter().any(|(i, _)| i.base <= a && a < i.end());
-    let (mut keep, mut gone) = (String::new(), String::new());
-    for line in text.lines() {
-        let addr = (!line.trim_start().starts_with('#')).then(|| line.split_whitespace().next().and_then(|w| u64::from_str_radix(w, 16).ok())).flatten();
-        let out = if addr.is_some_and(|a| !covered(a)) { &mut gone } else { &mut keep };
-        out.push_str(line);
-        out.push('\n');
-    }
-    let n = gone.lines().count();
-    if n == 0 {
-        return 0;
-    }
-    let mut side = profile.as_os_str().to_os_string();
-    side.push(".unmapped");
-    let side = std::path::PathBuf::from(side);
-    let mut all = std::fs::read_to_string(&side).unwrap_or_default();
-    all.push_str(&gone);
-    if std::fs::write(&side, all).is_ok() && std::fs::write(profile, keep).is_ok() {
-        eprintln!(
-            "switchrecomp: play profile {}: {n} addresses outside every module (the dump's and the {} run-time modules kept) moved to {}",
-            profile.display(),
-            aot.len(),
-            side.display()
-        );
-    }
-    n
-}
-
 fn build_game(path: &Path, cfg: &BuildCfg) -> Result<Game, String> {
     let started = Instant::now();
     eprintln!("switchrecomp: reading {}", path.display());
     let loaded = input::load(path)?;
-    let (is64, how) = program_arch(&loaded);
-    if !is64 {
-        return Err(refuse_32bit(path, &how));
-    }
-    let conflicts = arch_conflicts(&loaded, is64);
-    if !conflicts.is_empty() {
-        return Err(format!(
-            "{}: the program is {how}, but {}. The ExeFS mixes modules from two versions of the game (for example a 32-bit v1.0 module with a 64-bit update's main.npdm); decrypt it again in one go (`switchrecomp decrypt <base> --update <update>`).",
-            path.display(),
-            conflicts.join("; ")
-        ));
-    }
-    eprintln!("switchrecomp: program is {how}");
     let title = input::title_name(&loaded.exe);
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "game".into());
     let name = input::slug(cfg.name.clone().or_else(|| title.clone()).as_deref().unwrap_or(&stem));
-    // a game already in the library keeps its folder; new ones go in the library's games_dir
-    let out_dir = cfg.out.clone().unwrap_or_else(|| library::Library::load().games.iter().find(|g| g.name == name).map(|g| g.out_dir.clone()).unwrap_or_else(|| library::games_dir().join(&name)));
+    let out_dir = cfg.out.clone().unwrap_or_else(|| library::home().join("games").join(&name));
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let out_dir = std::path::absolute(&out_dir).unwrap_or(out_dir);
     let package = project::package_name(&name);
@@ -680,10 +475,6 @@ fn build_game(path: &Path, cfg: &BuildCfg) -> Result<Game, String> {
     // the play profile, with Kirikae's own checks (well formed, made by this dump)
     let play_path = default_profile(&out_dir, &package);
     retire_stale_profile(&play_path, &project::guest_identity(&loaded.exe.modules));
-    if !cfg.fresh {
-        let own: Vec<&kirikae_loader::Image> = loaded.exe.modules.iter().map(|m| &m.image).collect();
-        prune_unmapped_profile(&play_path, &out_dir, &package, &own);
-    }
     let play: Vec<u64> = if !cfg.fresh && play_path.is_file() {
         let space = CodeSpace::new(loaded.exe.modules.iter().map(|m| &m.image).collect());
         let p = project::load_profile(&play_path, &space, &project::guest_identity(&loaded.exe.modules))?;
@@ -696,47 +487,9 @@ fn build_game(path: &Path, cfg: &BuildCfg) -> Result<Game, String> {
         Vec::new()
     };
 
-    // The run-time modules (NROs) earlier sessions kept in the coverage folder are compiled ahead of time with the
-    // program (Kirikae's aot_modules). Kirikae itself only enters them at their exported symbols and at addresses a
-    // session interpreted, so seed them like the program's own modules: unwind tables, prologues, computed addresses.
-    // Super Smash Bros. Ultimate keeps 77 of them (fighters, UI): 6 million of their instructions were never compiled.
-    // Automatic when the NROs' code is small enough for one exe (Mario Party's 5); seeding Smash's 77 NROs took it to
-    // 99.54% but made a 2.78 GB exe, past the 2 GB Windows loads ("not a valid Win32 application"), so games over
-    // NRO_SEED_LIMIT are left to the run-time compiler until the NRO code goes in its own DLL.
-    // SWITCHRECOMP_SEED_NROS=1 forces seeding, =0 turns it off.
-    const NRO_SEED_LIMIT: u64 = 48 << 20;
-    let force = std::env::var("SWITCHRECOMP_SEED_NROS").ok();
-    let mut seed_exe = loaded.exe.clone();
-    if !cfg.fresh && force.as_deref() != Some("0") {
-        let own: Vec<&kirikae_loader::Image> = loaded.exe.modules.iter().map(|m| &m.image).collect();
-        let mut aot = project::aot_modules(&out_dir, &package, &own);
-        // a run-time module must be the program's architecture: a 32-bit NRO is never mixed into a 64-bit build
-        aot.retain(|(image, id)| {
-            let is32 = module_votes(image).0;
-            if is32 {
-                eprintln!("switchrecomp: run-time module {id} looks 32-bit; left out of seeding (the program is 64-bit)");
-            }
-            !is32
-        });
-        let code: u64 = aot.iter().map(|(i, _)| i.text.end - i.text.start).sum();
-        if force.as_deref() == Some("1") || code <= NRO_SEED_LIMIT {
-            if !aot.is_empty() {
-                eprintln!("switchrecomp: seeding {} run-time modules (NROs, {} MiB of code) from the coverage folder too", aot.len(), code >> 20);
-            }
-            for (image, id) in aot {
-                seed_exe.modules.push(kirikae_loader::package::Module { name: format!("nro:{}", &id[..id.len().min(16)]), image });
-            }
-        } else {
-            eprintln!(
-                "switchrecomp: {} run-time modules (NROs) hold {} MiB of code, too much to seed into one exe under Windows' 2 GB limit; their entry points and played addresses are still compiled ahead of time (SWITCHRECOMP_SEED_NROS=1 forces full seeding)",
-                aot.len(),
-                code >> 20
-            );
-        }
-    }
-    eprintln!("switchrecomp: analysing {} ({} modules)", title.as_deref().unwrap_or(&name), seed_exe.modules.len());
+    eprintln!("switchrecomp: analysing {} ({} modules)", title.as_deref().unwrap_or(&name), loaded.exe.modules.len());
     let t = Instant::now();
-    let mut analysis = seeds::analyse(&seed_exe, &play, cfg.seed);
+    let mut analysis = seeds::analyse(&loaded.exe, &play, cfg.seed);
     eprintln!(
         "switchrecomp: {} functions, {:.2}% of {} instructions reachable from entry points",
         analysis.functions_before,
@@ -768,12 +521,11 @@ fn build_game(path: &Path, cfg: &BuildCfg) -> Result<Game, String> {
     if !cfg.no_ghidra {
         let files = ghidra::discover(cfg.ghidra_seeds.as_deref(), path, &out_dir);
         if !files.is_empty() {
-            // the run-time modules too, so Ghidra seeds exported from an NRO match it
-            let g = ghidra::load(&seed_exe, &files)?;
+            let g = ghidra::load(&loaded.exe, &files)?;
             for u in &g.unmatched {
                 eprintln!("switchrecomp: seeds block {u} does not match this dump (another game, version or module): skipped");
             }
-            let added = seeds::add_outside(&seed_exe, &play, &mut analysis, &g.addresses);
+            let added = seeds::add_outside(&loaded.exe, &play, &mut analysis, &g.addresses);
             eprintln!(
                 "switchrecomp: outside seeds (Ghidra / arm_find): {} functions from {} file(s) ({} named), {} in code nothing reached yet: {} functions, {:.2}% reachable",
                 g.addresses.len(),
