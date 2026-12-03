@@ -57,6 +57,10 @@ fn nals(stream: &[u8]) -> Vec<(u8, usize)> {
 pub struct Nvdec {
     regs: Vec<u32>,
     h264: HashMap<u32, h264::Decoder>,
+    /// The frame the last picture on a channel produced, with the surfaces that picture named.
+    /// OpenH264 reports the frame of the picture before the one just submitted, so the surface write
+    /// is deferred by one picture, which keeps every frame in the surface of the picture that made it.
+    h264_pending: HashMap<u32, (Option<h264::Frame>, u32, u32)>,
     vp9: Arc<Mutex<Vp9State>>,
     pictures: u64,
 }
@@ -70,7 +74,7 @@ struct Vp9State {
 
 impl Default for Nvdec {
     fn default() -> Self {
-        Nvdec { regs: vec![0; reg::COUNT], h264: HashMap::new(), vp9: Arc::default(), pictures: 0 }
+        Nvdec { regs: vec![0; reg::COUNT], h264: HashMap::new(), h264_pending: HashMap::new(), vp9: Arc::default(), pictures: 0 }
     }
 }
 
@@ -152,7 +156,10 @@ impl Nvdec {
                 if frame.is_some() { "decoded" } else { "no output" }
             );
         }
-        let Some(f) = frame else { return Ok(()) };
+        // Write the frame the previous picture produced into the surfaces that picture named, and
+        // hold this picture's frame for the next call. The last frame of a stream stays held.
+        let previous = self.h264_pending.insert(context, (frame, luma, chroma));
+        let Some((Some(f), luma, chroma)) = previous else { return Ok(()) };
         let y = to_block_linear(&f.y, f.width, f.width, f.height, SURFACE_BLOCK_HEIGHT_LOG2);
         let uv_width = f.width.div_ceil(2) * 2;
         let uv = to_block_linear(&f.uv, uv_width, uv_width, f.height.div_ceil(2), SURFACE_BLOCK_HEIGHT_LOG2);

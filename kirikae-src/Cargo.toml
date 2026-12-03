@@ -12,7 +12,9 @@ repository = "https://github.com/Cor3Duo/kirikae"
 kirikae-a64 = { path = "crates/a64" }
 kirikae-loader = { path = "crates/loader" }
 kirikae-maxwell = { path = "crates/maxwell" }
-kirikae-rt = { path = "crates/rt", default-features = false }
+# default-features = true keeps the h264 feature on: the game's video is H.264,
+# so a shipped recomp must link a real decoder.
+kirikae-rt = { path = "crates/rt", default-features = true }
 kirikae-recomp = { path = "crates/recomp" }
 kirikae-testkit = { path = "crates/testkit" }
 
