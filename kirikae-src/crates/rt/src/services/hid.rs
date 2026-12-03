@@ -406,6 +406,9 @@ impl Service for Hid {
                 let b = npads(c).memory.read(&p.memory, NPAD_CONDITION + 8, 4);
                 Reply::ok().u64(u32::from_le_bytes(b[..4].try_into().unwrap()) as u64)
             }
+            // IsMainStatusActiveAndSupported: the recompiled game is the applet in the foreground, so the
+            // main status is active. Answering false makes the game stop taking input.
+            79 => Reply::ok().u32(1),
             200 => {
                 let device = (req.u32(0) >> 16) & 0xff;
                 Reply::ok().u32(1).u32(device.min(1) + 1)

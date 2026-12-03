@@ -221,10 +221,17 @@ impl Renderer {
         let formats = unsafe { surface_fn.get_physical_device_surface_formats(self.physical, surface) }.ok()?;
         let wanted: &[vk::Format] = if srgb { &[vk::Format::B8G8R8A8_SRGB, vk::Format::R8G8B8A8_SRGB] } else { &[vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM] };
         let blit_dst = |f: vk::Format| unsafe { self.instance.get_physical_device_format_properties(self.physical, f) }.optimal_tiling_features.contains(vk::FormatFeatureFlags::BLIT_DST);
+        // The swapchain's implied image parameters must be supported by the driver, so the format is taken
+        // from the ones that report support for the usages the window is created with. A format that cannot
+        // carry them fails vkGetPhysicalDeviceImageFormatProperties, and vkCreateSwapchainKHR then reports
+        // VUID-VkSwapchainCreateInfoKHR-imageFormat-01778 with a zero max extent.
+        let readable = crate::env_var!("KIRIKAE_PRESENT_DUMP").is_some() && caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        let usage = if readable { vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::TRANSFER_DST };
+        let works = |f: vk::Format| unsafe { self.instance.get_physical_device_image_format_properties(self.physical, f, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::empty()) }.is_ok_and(|p| p.max_extent.width > 0 && p.max_extent.height > 0);
         let format = wanted
             .iter()
-            .find_map(|w| formats.iter().find(|f| f.format == *w))
-            .or_else(|| formats.iter().find(|f| blit_dst(f.format)))
+            .find_map(|w| formats.iter().find(|f| f.format == *w && works(*w)))
+            .or_else(|| formats.iter().find(|f| works(f.format) && blit_dst(f.format)))
             .copied()?;
         let modes = unsafe { surface_fn.get_physical_device_surface_present_modes(self.physical, surface) }.unwrap_or_default();
         let order: &[vk::PresentModeKHR] =
@@ -232,8 +239,6 @@ impl Renderer {
         let mode = order.iter().copied().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
         let count = if caps.max_image_count > 0 { (caps.min_image_count + 1).min(caps.max_image_count) } else { caps.min_image_count + 1 };
         let old = self.swapchain.as_ref().map_or(vk::SwapchainKHR::null(), |sc| sc.handle);
-        let readable = crate::env_var!("KIRIKAE_PRESENT_DUMP").is_some() && caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
-        let usage = if readable { vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::TRANSFER_DST };
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
             .min_image_count(count)

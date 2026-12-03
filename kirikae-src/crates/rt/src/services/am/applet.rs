@@ -93,6 +93,9 @@ impl Service for CommonStateGetter {
             61 => Reply::ok().copy_handle(c.process().create_event(false)),
             66 => Reply::ok(),
             300 => Reply::ok().u32(1),
+            // 900 asks whether the applet supports being asked to focus. The recompiled game is
+            // the only applet running, so there is nothing to ask about: not supported.
+            900 => Reply::ok().u8(0),
             _ => unimplemented("am/ICommonStateGetter", c, req),
         }
     }
