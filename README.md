@@ -15,12 +15,12 @@ the game runs with zero debug overhead.
 One clone, one cargo package: the tool, the app, and the recompiler all live in this repo.
 
 - `Cargo.toml` — the two binaries and every dependency, wired by path into `kirikae-src/crates/*`.
-- `src/main.rs` → **switchrecomp.exe**: the command line (inspect, extract, build, play, refine, coverage, doctor) and the engine the app runs.
+- `src/main.rs` → **switchrecomp.exe**: the command line (inspect, extract, build, play, refine, coverage, shaders, doctor) and the engine the app runs.
 - `src/app.rs` → **switchrecomp-app.exe**, installed as `Singularity Tool.exe`: the desktop app. Its **Debug** tab has a toggle for every switch; check the boxes, press **Play**, and the tool sets the matching `KIRIKAE_*` variables on the game process. Settings persist in `switchrecomp-app.json`. Start it from this folder with `singularity-tool.cmd` (uses your existing game library).
-- `src/` the rest of the modules: `crypto/` (NCA/NCZ key handling), `seeds.rs`, `input.rs`, `library.rs`, `linker.rs`, `doctor.rs`, `ghidra.rs`, `sudachi.rs`, `toolchain.rs`.
+- `src/` the rest of the modules: `crypto/` (NCA/NCZ key handling), `seeds.rs`, `shaders.rs`, `input.rs`, `library.rs`, `linker.rs`, `doctor.rs`, `ghidra.rs`, `sudachi.rs`, `toolchain.rs`.
 - `kirikae-src/` — the Kirikae recompiler, vendored here at the commit this project builds on (upstream Cor3Duo/kirikae `726c4a1` plus this project's work).
 - `assets/background.png` — the app's window background, embedded in the app binary.
-- `wip/` — drafts ahead of what builds here (`app_tools.rs`, `shaders.rs`, a newer `seeds.rs`). They are not in the module tree, so they are not compiled: they call Kirikae APIs this snapshot does not have yet.
+- `wip/` — drafts ahead of what builds here (`app_tools.rs`, a newer `seeds.rs`). They are not in the module tree, so they are not compiled: they call Kirikae APIs this snapshot does not have yet. (`shaders.rs` used to be here; it now compiles as `src/shaders.rs`.)
 
 The checked-in `Singularity Tool.exe` and `switchrecomp.exe` come from a slightly newer
 revision than `src/`, so building from source gives you working binaries that are close
@@ -69,6 +69,24 @@ cargo test  --workspace    # the kirikae crate tests, using synthetic homebrew i
 
 `KIRIKAE_DEBUG_DIR` is the folder for all of the above; the GUI text box sets it
 (default `debug_dumps`, relative to the game folder, or use a full path).
+
+## Shader corpus
+
+`switchrecomp shaders <dump|folder> <dir>` runs the shader translator over every
+shader program a game has, and writes `shaders.tsv`: one row per program with its
+stage, its verdict (clean, needs run-time constants, unsupported instructions,
+invalid SPIR-V), the opcodes it needs, instruction count and where it was found.
+It answers "what does the translator still not know for this game" in one pass.
+
+Two sources, because games keep programs in two places:
+
+- `shaders <dump> <dir>` — programs stored as files in the RomFS, including ones
+  inside zstd frames of packed archives.
+- `shaders <folder> <dir>` — the `<addr>_<stage>.code.bin` files the runtime writes
+  with `KIRIKAE_DUMP_SHADERS=1`. A game that builds its programs at run time has no
+  program files to scan, so this is the only way to see them. Metroid Prime
+  Remastered is that case: its 50 distinct fragment programs come out of memory,
+  and scanning its RomFS finds nothing.
 
 ## PowerShell runs (adapted from part3)
 
