@@ -9,6 +9,7 @@ mod ehcheck;
 mod input;
 mod library;
 mod linker;
+mod pacer;
 mod seeds;
 mod shaders;
 mod sudachi;
@@ -56,6 +57,14 @@ usage:
   switchrecomp remove <game>                 take a game off the list (its files stay)
   switchrecomp play <game> [--stats] [--vsync] [--handheld]
   switchrecomp coverage <game>               summary of the services/SVCs/shaders the game used
+  switchrecomp pacer [--cost <ms>] [--frames <n>] [--interval <n>] [--tail <ms>] [--plain] [--sim]
+                                             run the frame pacer's beat grid against a simulated
+                                             per-frame cost on this machine: how many frames land
+                                             on the 16.7 ms beat, how many drift to 17-25 ms (the
+                                             judder), sleeps per frame, and how late the OS timer
+                                             lands each sleep. --sim uses a model clock (a sleep
+                                             lands 2 ms late, the spin tail absorbs that),
+                                             --plain runs with no spin tail
   switchrecomp list                          games you have built
   switchrecomp syms <dump> [pattern]         exported function symbols
   switchrecomp scan <folder>... [--json]     list the dumps in folders: what each is and whether it can be built
@@ -86,6 +95,7 @@ fn main() -> ExitCode {
         Some("refine") => cmd_refine(&args[1..]),
         Some("play" | "run") => cmd_play(&args[1..]),
         Some("coverage") => cmd_coverage(&args[1..]),
+        Some("pacer") => pacer::run(&args[1..]),
         Some("list" | "ls") => cmd_list(),
         Some("remove" | "rm") => cmd_remove(&args[1..]),
         Some("syms") => cmd_syms(&args[1..]),
