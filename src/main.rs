@@ -10,6 +10,7 @@ mod input;
 mod library;
 mod linker;
 mod seeds;
+mod shaders;
 mod sudachi;
 mod toolchain;
 
@@ -58,6 +59,9 @@ usage:
   switchrecomp list                          games you have built
   switchrecomp syms <dump> [pattern]         exported function symbols
   switchrecomp scan <folder>... [--json]     list the dumps in folders: what each is and whether it can be built
+  switchrecomp shaders <dump|folder> <dir>   every shader program in the dump's RomFS, or in a folder
+                                             of shader dumps (`KIRIKAE_DUMP_SHADERS=1` writes them),
+                                             translated: <dir>/shaders.tsv lists each one's gaps
   switchrecomp sudachi                       where Sudachi puts its ExeFS / RomFS dumps (they can be built from there)
   switchrecomp decrypt <nsp|nsz|xci|xcz|nca> [-o <dir>] [--keys <dir|prod.keys>] [--update <update.nsp|nsz>] [--no-romfs] [--force]
                                              --update: apply an update (code from the update, RomFS patched)
@@ -142,6 +146,20 @@ fn main() -> ExitCode {
                 Ok(())
             });
             r
+        }
+        Some("shaders") => {
+            // shader corpus: every shader program in a dump's RomFS, or in a folder of shader dumps
+            // (`KIRIKAE_DUMP_SHADERS=1` writes <addr>_<stage>.code.bin), translated, with the gaps
+            // each program reports written to <dir>/shaders.tsv
+            parse(&args[1..]).and_then(|a| {
+                let src = Path::new(a.arg(0, "dump")?);
+                let out = Path::new(a.arg(1, "dir")?);
+                if src.is_dir() {
+                    shaders::run_dir(src, out)
+                } else {
+                    shaders::run(src, out, a.flag("all-files"))
+                }
+            })
         }
         Some("-h" | "--help" | "help") => {
             println!("{USAGE}");

@@ -3645,6 +3645,7 @@ dependencies = [
  "image",
  "kirikae-a64",
  "kirikae-loader",
+ "kirikae-maxwell",
  "kirikae-recomp",
  "kirikae-testkit",
  "rfd",
