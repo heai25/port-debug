@@ -408,13 +408,36 @@ fn pace(interval: u32) {
     let now = std::time::Instant::now();
     let current = (now.duration_since(epoch).as_nanos() * 60 / 1_000_000_000) as u64;
     match last.map(|l| l + interval as u64) {
-        Some(target) if blank(target) > now => {
-            let wait = blank(target) - now;
-            crate::display::PACED_NS.fetch_add(wait.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            std::thread::sleep(wait);
-            *last = Some(target);
+        Some(beat) if blank(beat) > now => {
+            let target = blank(beat);
+            let wait = target - now;
+            // The OS timer lands a sleep late by its granularity (about 1-2 ms on Windows),
+            // which is 6-12% of a 16.7 ms frame. Sleep the bulk, then spin the last 1.5 ms
+            // so the frame lands on the beat instead of after it. Only the presenting thread
+            // spins, so the cost is bounded to one core.
+            let tail = std::time::Duration::from_micros(1500);
+            if wait > tail {
+                let bulk = wait - tail;
+                std::thread::sleep(bulk);
+                let mut spun = std::time::Instant::now();
+                while spun < target {
+                    std::hint::spin_loop();
+                    spun = std::time::Instant::now();
+                }
+                // Count the real time waited, not one tick per spin loop.
+                crate::display::PACED_NS.fetch_add((spun - now).as_nanos() as u64, Ordering::Relaxed);
+            } else {
+                crate::display::PACED_NS.fetch_add(wait.as_nanos() as u64, Ordering::Relaxed);
+                std::thread::sleep(wait);
+            }
+            *last = Some(beat);
         }
-        _ => *last = Some(current),
+        // The game is CPU-bound: a frame landed after its beat. Sleeping to the next beat on
+        // every frame here adds latency and pushes the cadence to two beats, so sleep nothing
+        // and re-phase. Measured: enforcing the beat floor on a CPU-bound menu dropped fps
+        // from ~60 to 40-47, while sleeping only when ahead held ~60 fps in game.
+        Some(_) => *last = Some(current),
+        None => *last = Some(current),
     }
 }
 

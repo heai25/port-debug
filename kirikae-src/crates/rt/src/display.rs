@@ -27,14 +27,44 @@ pub fn uncapped_fps(frames: u64, secs: f64, paced: u64) -> f64 {
 }
 static LONGEST: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static BUCKETS: std::sync::Mutex<[u64; 7]> = std::sync::Mutex::new([0; 7]);
+
+/// Frame intervals in ms, bucketed, printed every 60 frames with `KIRIKAE_STATS=3`.
+/// Averages hide stutter: the buckets show whether frames land on the 16.7 ms grid
+/// or drift into 25-33 ms, which is what the eye reads as judder.
+fn bucket(ms: f64) -> usize {
+    match ms {
+        _ if ms < 17.0 => 0,
+        _ if ms < 21.0 => 1,
+        _ if ms < 26.0 => 2,
+        _ if ms < 33.0 => 3,
+        _ if ms < 50.0 => 4,
+        _ if ms <= 100.0 => 5,
+        _ => 6,
+    }
+}
 
 fn note_frame() {
     let now = std::time::Instant::now();
     if let Some(last) = LAST_FRAME.lock().unwrap().replace(now) {
         LONGEST.fetch_max((now - last).as_nanos() as u64, Ordering::Relaxed);
-        if now - last > std::time::Duration::from_millis(100) && std::env::var("KIRIKAE_STATS").is_ok_and(|v| v == "2") {
+        let ms = (now - last).as_secs_f64() * 1e3;
+        if std::env::var("KIRIKAE_STATS").is_ok_and(|v| v == "2") && now - last > std::time::Duration::from_millis(100) {
             let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            eprintln!("kirikae: hitch: frame {} took {:.0} ms, ending at {:.3}", FRAMES.load(Ordering::Relaxed), (now - last).as_secs_f64() * 1e3, unix.as_secs_f64());
+            eprintln!("kirikae: hitch: frame {} took {:.0} ms, ending at {:.3}", FRAMES.load(Ordering::Relaxed), ms, unix.as_secs_f64());
+        }
+        if std::env::var("KIRIKAE_STATS").is_ok_and(|v| v == "3") {
+            let frame = FRAMES.load(Ordering::Relaxed);
+            let mut b = BUCKETS.lock().unwrap();
+            b[bucket(ms)] += 1;
+            if frame % 60 == 0 {
+                static LAST_PACED: AtomicU64 = AtomicU64::new(0);
+                let paced = PACED_NS.load(Ordering::Relaxed);
+                let spent = paced - LAST_PACED.swap(paced, Ordering::Relaxed);
+                eprintln!("kirikae: pacing at frame {}: {} <17  {} 17-20  {} 21-25  {} 26-33  {} 34-50  {} 51-100  {} >100 ms, {:.0} ms paced",
+                    frame, b[0], b[1], b[2], b[3], b[4], b[5], b[6], spent as f64 / 1e6);
+                *b = [0; 7];
+            }
         }
     }
 }
