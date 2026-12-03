@@ -14,7 +14,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue) -and (Test-Path "$env
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 }
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Say "Rust is not installed. Run setup.ps1, or get Rust from https://rustup.rs."; exit 1 }
-if (-not (Test-Path "$root\kirikae-src\crates\rt\Cargo.toml")) { Say "kirikae-src is not fetched. Run: git submodule update --init --recursive"; exit 1 }
+if (-not (Test-Path "$root\kirikae-src\crates\rt\Cargo.toml")) { Say "kirikae-src is missing. Re-clone https://github.com/heai25/port-debug.git"; exit 1 }
 
 # Pin Microsoft's linker: devkitPro, MSYS2, Git and Cygwin put a Unix link.exe on PATH that rustc would call instead.
 if (-not $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER) {

@@ -12,13 +12,13 @@ the game runs with zero debug overhead.
 
 ## What is in this folder
 
-The project is one cargo package plus the recompiler as a submodule:
+One clone, one cargo package: the tool, the app, and the recompiler all live in this repo.
 
-- `Cargo.toml` — the two binaries and every dependency, wired by path into the submodule.
+- `Cargo.toml` — the two binaries and every dependency, wired by path into `kirikae-src/crates/*`.
 - `src/main.rs` → **switchrecomp.exe**: the command line (inspect, extract, build, play, refine, coverage, doctor) and the engine the app runs.
 - `src/app.rs` → **switchrecomp-app.exe**, installed as `Singularity Tool.exe`: the desktop app. Its **Debug** tab has a toggle for every switch; check the boxes, press **Play**, and the tool sets the matching `KIRIKAE_*` variables on the game process. Settings persist in `switchrecomp-app.json`. Start it from this folder with `singularity-tool.cmd` (uses your existing game library).
 - `src/` the rest of the modules: `crypto/` (NCA/NCZ key handling), `seeds.rs`, `input.rs`, `library.rs`, `linker.rs`, `doctor.rs`, `ghidra.rs`, `sudachi.rs`, `toolchain.rs`.
-- `kirikae-src/` — the Kirikae recompiler, as a git submodule.
+- `kirikae-src/` — the Kirikae recompiler, vendored here at the commit this project builds on (upstream Cor3Duo/kirikae `726c4a1` plus this project's work).
 - `assets/background.png` — the app's window background, embedded in the app binary.
 - `wip/` — drafts ahead of what builds here (`app_tools.rs`, `shaders.rs`, a newer `seeds.rs`). They are not in the module tree, so they are not compiled: they call Kirikae APIs this snapshot does not have yet.
 
@@ -29,16 +29,16 @@ to, but not byte-identical with, the ones in the folder.
 ## Building
 
 ```
-git clone --recurse-submodules https://github.com/heai25/port-debug.git
+git clone https://github.com/heai25/port-debug.git
 cd port-debug
 powershell -File setup.ps1      # downloads everything, then builds
 ```
 
 `setup.ps1` installs Rust (rustup) and the Visual Studio C++ build tools if they are
-missing, fetches the `kirikae-src` submodule, downloads every crate from crates.io
-(eframe, egui, serde, image, ruzstd, cranelift, vulkano, opus), builds both binaries
-into the folder, and finishes with `switchrecomp doctor` to check the machine.
-Logs go to `setup.log`.
+missing, downloads every crate from crates.io (eframe, egui, serde, image, ruzstd,
+cranelift, vulkano, opus), builds both binaries into the folder, and finishes with
+`switchrecomp doctor` to check the machine. Logs go to `setup.log`. Nothing is fetched
+from a submodule: the recompiler is vendored in this repo.
 
 To rebuild after changing source: `powershell -File build.ps1`. Builds go to
 `%LOCALAPPDATA%\srt-tool` on a short path, because the MSVC linker fails over 260
@@ -99,11 +99,12 @@ In this repo:
 
 - `src/main.rs` — the command line, the build/refine engine, and `switchrecomp doctor`
 - `src/app.rs` — the Debug tab: GUI toggles, env passing to Play
-- `wip/app_tools.rs`, `wip/shaders.rs` — drafts of a Tools tab and a shader scanner, ahead of the submodule API
+- `wip/app_tools.rs`, `wip/shaders.rs` — drafts of a Tools tab and a shader scanner, ahead of the vendored Kirikae API
 - `src/crypto/` — NCA/NCZ/eticket key handling, with public test vectors
 - `run-mpr.ps1` — the diagnostics run lines below
+- `setup.ps1`, `build.ps1` — install dependencies and build; rebuild after edits
 
-In the `kirikae-src` submodule:
+In `kirikae-src` (vendored in this repo):
 
 - `crates/rt/src/debug_tools.rs` — config, dump folder, breadcrumb ring buffer, crash report
 - `crates/rt/src/fault.rs` — VEH handler + crash report writer
@@ -118,13 +119,13 @@ In the `kirikae-src` submodule:
 ## Getting a working copy
 
 ```
-git clone --recurse-submodules https://github.com/heai25/port-debug.git
+git clone https://github.com/heai25/port-debug.git
 cd port-debug
 powershell -File setup.ps1
 ```
 
-`setup.ps1` installs what is missing, fetches the submodule, downloads every crate and
-builds the tool. Then set your game library path in `singularity-tool.cmd`
-(`SWITCHRECOMP_HOME`) and put your own paths in `library.json`, which ships as a
-placeholder template: it names no game, no dump folder and no machine. Add your game
-entry from there.
+`setup.ps1` installs what is missing, downloads every crate and builds the tool; the
+recompiler is already in the folder. Then set your game library path in
+`singularity-tool.cmd` (`SWITCHRECOMP_HOME`) and put your own paths in `library.json`,
+which ships as a placeholder template: it names no game, no dump folder and no machine.
+Add your game entry from there.

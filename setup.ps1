@@ -14,23 +14,16 @@ New-Item -ItemType Directory -Force $tmp | Out-Null
 # Windows then blocks them.
 Get-ChildItem $root -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
 
-# --- 1. Git and the Kirikae submodule --------------------------------------------------------------------
-Step 'Kirikae submodule (the recompiler this project builds on)'
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-    Say '  git is not installed. Install Git for Windows from https://git-scm.com/downloads and run this again.'
+# --- 1. Kirikae source ------------------------------------------------------------------------------------
+Step 'Kirikae source (the recompiler this project builds on)'
+if (-not (Test-Path (Join-Path $root 'kirikae-src\crates\rt\Cargo.toml'))) {
+    Say "  missing: $root\kirikae-src. Re-clone the repo: git clone https://github.com/heai25/port-debug.git"
     exit 1
 }
-if (-not (Test-Path (Join-Path $root 'kirikae-src\crates\rt\Cargo.toml'))) {
-    Say '  not fetched yet: downloading the submodule (git submodule update)'
-    Push-Location $root
-    & git submodule update --init --recursive 2>&1 | ForEach-Object { Add-Content $log $_ }
-    Pop-Location
-    if (-not (Test-Path (Join-Path $root 'kirikae-src\crates\rt\Cargo.toml'))) {
-        Say '  the submodule is still missing. Run: git submodule update --init --recursive'
-        exit 1
-    }
-}
 Say "  present: $root\kirikae-src"
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    Say '  git is not installed. Installing it is not needed to build, but get Git for Windows from https://git-scm.com/downloads to pull updates.'
+}
 
 # --- 2. Rust --------------------------------------------------------------------------------------------
 Step 'Rust (compiles the tool, the app and the games)'
