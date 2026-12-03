@@ -1,3 +1,5 @@
+use std::io::Write;
+
 use ash::vk;
 use kirikae_maxwell::{Kind, Stage};
 
@@ -463,6 +465,7 @@ impl Renderer {
         let cmd = self.cmd;
         let d = &self.device;
         let b = &mut self.bound;
+        let log: Option<(u32, u32, [f32; 4], [i32; 4], bool, bool, bool)>;
         unsafe {
             if changed(&mut b.pipeline, pipeline) {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
@@ -540,6 +543,7 @@ impl Renderer {
                     d.cmd_set_stencil_write_mask(cmd, face, s[6] & 0xff);
                 }
             }
+            log = Some((index.map(|i| i.3).unwrap_or(draw.count), draw.instance, [viewport.x, viewport.y, viewport.width, viewport.height], [scissor.offset.x, scissor.offset.y, scissor.extent.width as i32, scissor.extent.height as i32], test, write, cull != vk::CullModeFlags::NONE));
             let kind = match topology {
                 vk::PrimitiveTopology::POINT_LIST => 0,
                 vk::PrimitiveTopology::LINE_LIST | vk::PrimitiveTopology::LINE_STRIP => 1,
@@ -563,6 +567,9 @@ impl Renderer {
                 }
             }
         }
+        if let Some(l) = log {
+            self.raster_log(program, extent, topology, l);
+        }
         self.bind_descriptors(vk::PipelineBindPoint::GRAPHICS, set_layout, layout, &descriptors, &mut scratch);
         unsafe {
             let d = &self.device;
@@ -585,6 +592,23 @@ impl Renderer {
         self.scratch = scratch;
         self.lap(8, &mut lap);
         Ok(())
+    }
+
+    /// Logs one draw's coverage: the surface it writes, the primitive count, the viewport and scissor it
+    /// rasterises into, and the depth and cull state. With `KIRIKAE_LOG_RASTER=<dir>` this names the draws
+    /// that reach a region of the screen, so geometry that is never drawn can be told from geometry that
+    /// is drawn dark.
+    fn raster_log(&self, program: u64, extent: (u32, u32), topology: vk::PrimitiveTopology, log: (u32, u32, [f32; 4], [i32; 4], bool, bool, bool)) {
+        static LOG: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> = std::sync::OnceLock::new();
+        let Some(file) = LOG.get_or_init(|| {
+            let dir = crate::env_var!("KIRIKAE_LOG_RASTER")?;
+            let path = std::path::Path::new(dir).join("raster.log");
+            std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(std::io::BufWriter::new).map(std::sync::Mutex::new)
+        }) else {
+            return;
+        };
+        let (count, instances, view, scissor, test, write, cull) = log;
+        let _ = writeln!(file.lock().unwrap(), "draw {program:x} target {}x{} prim {topology:?} count {count} instances {instances} view {:.1} {:.1} {:.1} {:.1} scissor {} {} {} {} depth_test {test} depth_write {write} cull {cull}", extent.0, extent.1, view[0], view[1], view[2], view[3], scissor[0], scissor[1], scissor[2], scissor[3]);
     }
 }
 
