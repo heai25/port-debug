@@ -428,6 +428,11 @@ pub fn run_until(c: &mut Cpu, stop_pc: u64, stop_sp: u64) {
                 let ret = c.x[30];
                 f(c);
                 entering = c.pc != ret;
+                // A chain of short native calls is a spin loop, and the compiled code only polls at a
+                // chunk back-edge. Consume the poll budget after every call so the scheduler can run.
+                if c.poll() {
+                    break;
+                }
             }
             None => {
                 let pc = c.pc;
@@ -439,7 +444,7 @@ pub fn run_until(c: &mut Cpu, stop_pc: u64, stop_sp: u64) {
                 }
                 entering = false;
                 crate::interp::step(c);
-                if c.pc <= pc && c.poll() {
+                if c.poll() {
                     break;
                 }
             }

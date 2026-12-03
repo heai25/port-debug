@@ -9,6 +9,9 @@ use crate::kernel::KThread;
 use crate::process::{run_until, Process};
 
 pub const POLL_INTERVAL: u32 = 2048;
+pub const STARVE_AFTER_MS: u64 = 20;
+pub const BOOST_SLICE_MS: u64 = 1;
+const MAX_BOOST: u64 = 64;
 const HOST_STACK: usize = 256 << 20;
 const CORES: usize = 4;
 const MIGRATION_MIN_PRIORITY: i32 = 2;
@@ -19,6 +22,7 @@ struct Ready {
     asked: Option<u64>,
     turn: Arc<Condvar>,
     running: bool,
+    starved: Option<Instant>,
 }
 
 impl Ready {
@@ -31,7 +35,23 @@ impl Ready {
     }
 
     fn key(&self) -> (i32, u64) {
-        (self.priority(), self.seq)
+        // Horizon priorities are smaller-is-better and the queue orders by min key, so the starved thread is
+        // lifted by lowering its key.
+        (self.priority() - self.boost(), self.seq)
+    }
+
+    /// A thread that stays ready and top-ranked for its core without running is starved by strict priority.
+    /// The Horizon arbiter's priority inheritance only runs on ArbitrateLock, ArbitrateUnlock and
+    /// WaitProcessWideKeyAtomic, so a game spin lock (NPool, CMutex, SdkRecursiveMutex) that is held by a
+    /// lower priority thread never inherits. Boost the starved thread in 1 ms slices after 20 ms so the
+    /// lock holder gets a core.
+    fn boost(&self) -> i32 {
+        let Some(at) = &self.starved else { return 0 };
+        let ms = at.elapsed().as_millis() as u64;
+        if ms < STARVE_AFTER_MS {
+            return 0;
+        }
+        ((ms - STARVE_AFTER_MS) / BOOST_SLICE_MS).min(MAX_BOOST) as i32
     }
 }
 
@@ -117,6 +137,15 @@ impl GilState {
                 top[core] = Some(i);
             }
         }
+        // Track how long each ready thread has been ranked below the thread that owns its core. The boost in
+        // Ready::key is what makes a starved lock holder reach the top of the queue.
+        for (i, r) in self.ready.iter_mut().enumerate() {
+            if top[r.core()] == Some(i) {
+                r.starved = None;
+            } else if r.starved.is_none() {
+                r.starved = Some(Instant::now());
+            }
+        }
         top
     }
 
@@ -189,7 +218,7 @@ impl Gil {
         let _prof = crate::prof::enter(crate::prof::Cat::LockWait);
         let mut st = self.state.lock().unwrap();
         let seq = st.tick();
-        st.ready.push(Ready { thread: me.clone(), seq, asked: None, turn: TURN.with(|t| t.clone()), running: false });
+        st.ready.push(Ready { thread: me.clone(), seq, asked: None, turn: TURN.with(|t| t.clone()), running: false, starved: None });
         drop(self.queue(st, me.id));
     }
 
@@ -302,11 +331,16 @@ impl Gil {
         let mut v = vec![format!("cores run {:?}, lock holder {:?}", top.map(|t| t.map(|i| st.ready[i].thread.id)), st.holder)];
         for r in &st.ready {
             v.push(format!(
-                "thread {}: core {} (mask {:#x}), priority {}, {}",
+                "thread {}: core {} (mask {:#x}), priority {}{}, {}",
                 r.thread.id,
                 r.core(),
                 r.thread.affinity.load(Ordering::Relaxed),
                 r.priority(),
+                match &r.starved {
+                    Some(at) if crate::env_var!("KIRIKAE_TRACE_STARVE").is_some() => format!(" (+{} boosted, starved {} ms)", r.boost(), at.elapsed().as_millis()),
+                    Some(at) => format!(" (starved {} ms)", at.elapsed().as_millis()),
+                    None => String::new(),
+                },
                 if r.running { "running" } else if r.asked.is_some() { "waiting for its core" } else { "holds the lock" }
             ));
         }
@@ -738,7 +772,7 @@ mod tests {
         let mut st = GilState::default();
         for t in threads {
             let seq = st.tick();
-            st.ready.push(Ready { thread: t.clone(), seq, asked: Some(seq), turn: Arc::new(Condvar::new()), running: false });
+            st.ready.push(Ready { thread: t.clone(), seq, asked: Some(seq), turn: Arc::new(Condvar::new()), running: false, starved: None });
         }
         st
     }
@@ -808,5 +842,15 @@ mod tests {
         assert_eq!(next(&mut st), Some(1));
         st.ready[0].asked = None;
         assert_eq!(next(&mut st), Some(2));
+    }
+
+    #[test]
+    fn a_starved_thread_is_lifted_past_a_higher_priority_one() {
+        // Horizon priorities are smaller-is-better. Thread 2 is low priority and shares core 0 with a
+        // high priority spin loop, so strict priority alone never gives it the core.
+        let mut st = state(&[thread(1, 10, 0, 1), thread(2, 40, 0, 1)]);
+        assert_eq!(next(&mut st), Some(1));
+        st.ready[1].starved = Some(Instant::now() - Duration::from_millis(STARVE_AFTER_MS + 40));
+        assert_eq!(next(&mut st), Some(2), "the starved lock holder gets the core");
     }
 }
